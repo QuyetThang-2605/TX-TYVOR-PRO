@@ -1,3 +1,36 @@
 #ifndef LV_CONF_H
-#include "../../../../experiments/tft_spi_320x240/lv_conf.h"
+#define LV_CONF_H
+#include <stdlib.h>
+#define LV_COLOR_DEPTH 16
+#define LV_DEF_REFR_PERIOD 4
+#define LV_USE_OS LV_OS_NONE
+/* Use ESP-IDF CLIB allocator backed by 8MB Octal PSRAM (frees 96KB internal DRAM & prevents OOM abort) */
+#define LV_USE_STDLIB_MALLOC LV_STDLIB_CLIB
+#define LV_USE_STDLIB_STRING LV_STDLIB_CLIB
+#define LV_USE_STDLIB_SPRINTF LV_STDLIB_CLIB
+#define LV_USE_LOG 0
+#define LV_USE_ASSERT_NULL 1
+#define LV_USE_ASSERT_MALLOC 1
+#define LV_ASSERT_HANDLER abort();
+#define LV_USE_THEME_DEFAULT 0
+#define LV_USE_THEME_SIMPLE 0
+#define LV_FONT_MONTSERRAT_12 1
+#define LV_FONT_MONTSERRAT_14 1
+#define LV_FONT_MONTSERRAT_18 1
+#define LV_FONT_MONTSERRAT_20 1
+#define LV_FONT_MONTSERRAT_28 1
+#define LV_FONT_MONTSERRAT_40 1
+#define LV_FONT_MONTSERRAT_48 1
+#define LV_FONT_DEFAULT &lv_font_montserrat_20
+#define LV_BUILD_EXAMPLES 0
+#define LV_BUILD_DEMOS 0
+#define LV_USE_SYSMON 0
+#define LV_USE_PERF_MONITOR 0
+#define LV_USE_MEM_MONITOR 0
+#define LV_DRAW_SW_SUPPORT_RGB565 1
+#define LV_USE_LODEPNG 0
+#define LV_USE_LIBJPEG_TURBO 0
+#define LV_USE_TJPGD 0
+#define LV_USE_FFMPEG 0
+#define LV_USE_SDL 0
 #endif

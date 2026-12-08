@@ -1,10 +1,10 @@
 #include "ui_theme.h"
 int tyvor_ui321_layout(int w, int h, tyvor_ui321_layout_t *l) {
-  if (!l || !((w == 320 && h == 240) || (w == 448 && h == 368)))
+  if (!l || !((w == 320 && h == 240) || (w == 448 && h == 368) || (w == 462 && h == 346)))
     return -1;
   int top = h * 36 / 315;
   *l = (tyvor_ui321_layout_t){
-      w, h, w == 320 ? 14 : 20, w == 320 ? 6 : 10, top, top, h - top, w == 448};
+      w, h, w == 320 ? 14 : 20, w == 320 ? 6 : 10, top, top, h - top, w >= 448};
   return 0;
 }
 void tyvor_ui321_surface(lv_obj_t *o, uint32_t color, int radius) {

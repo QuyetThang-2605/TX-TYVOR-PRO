@@ -20,6 +20,7 @@ include("${TYVOR_ROOT}/stm32/engine/sources.cmake")
 
 add_executable(tyvor_discovery_tft
   main.c
+  tyvor_sd_spi.c
   "${TYVOR_ROOT}/stm32/boards/stm32f4_discovery/discovery_demo.c"
   "${TYVOR_ROOT}/stm32/Core/Src/tyvor_bridge.c"
   "${TYVOR_ROOT}/stm32/engine/tyvor_core_bridge.c"
@@ -62,7 +63,7 @@ target_include_directories(tyvor_discovery_tft SYSTEM PRIVATE
   "${HAL}/Inc")
 
 target_compile_definitions(tyvor_discovery_tft PRIVATE
-  STM32F407xx USE_HAL_DRIVER HSE_VALUE=8000000U
+  STM32F407xx USE_HAL_DRIVER HSE_VALUE=12000000U
   TYVOR_BENCH_ONLY=1 TYVOR_ENABLE_RF=0 TYVOR_DIAGNOSTICS=1
   LV_CONF_INCLUDE_SIMPLE=1 LV_KCONFIG_IGNORE=1)
 
@@ -71,10 +72,10 @@ target_compile_options(tyvor_discovery_tft PRIVATE
 
 target_link_options(tyvor_discovery_tft PRIVATE
   ${CPU_FLAGS} -nostartfiles --specs=nano.specs --specs=nosys.specs
-  "-T${CMAKE_CURRENT_LIST_DIR}/STM32F407VGT6.ld" -Wl,--gc-sections
+  "-T${TYVOR_ROOT}/stm32/BSP/STM32F407VET6.ld" -Wl,--gc-sections
   "-Wl,-Map=${CMAKE_BINARY_DIR}/tyvor_discovery_tft.map" -Wl,--print-memory-usage)
 
-set_target_properties(tyvor_discovery_tft PROPERTIES SUFFIX .elf LINK_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/STM32F407VGT6.ld")
+set_target_properties(tyvor_discovery_tft PROPERTIES SUFFIX .elf LINK_DEPENDS "${TYVOR_ROOT}/stm32/BSP/STM32F407VET6.ld")
 add_custom_command(TARGET tyvor_discovery_tft POST_BUILD
   COMMAND "${CMAKE_OBJCOPY}" -O binary $<TARGET_FILE:tyvor_discovery_tft> "${CMAKE_BINARY_DIR}/tyvor_discovery_tft.bin"
   COMMAND "${CMAKE_SIZE}" $<TARGET_FILE:tyvor_discovery_tft>)

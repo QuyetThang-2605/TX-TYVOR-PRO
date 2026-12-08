@@ -5,40 +5,40 @@
 #include "tyvor_bench_transport.h"
 #include "tyvor_async_tx.h"
 #include "tyvor_crsf.h"
+#include "tyvor_sd_spi.h"
 #include "ui.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 /* ============================================================================
- * PIN MAPPING — STM32F407G-DISC1 (P1/P2) <-> 3.2" TFT SPI 240x320 V1.0
+ * PIN MAPPING — saolalink v1 / MAIN MCU (STM32F407VETx, 12MHz HSE, No SD)
  * ============================================================================
- *  1. VCC       -> 5V (or VDD/3V)
- *  2. GND       -> GND
- *  3. CS        -> PB12
- *  4. RESET     -> PD8
- *  5. DC        -> PD9
- *  6. SDI(MOSI) -> PB15 (SPI2_MOSI AF5)
- *  7. SCK       -> PB13 (SPI2_SCK  AF5)
- *  8. LED       -> PD10 (Active HIGH backlight)
- *  9. SDO(MISO) -> PB14 (SPI2_MISO AF5)
- * 10. T_CLK     -> PB10 (XPT2046 Touch Clock)
- * 11. T_CS      -> PE15 (XPT2046 Touch Chip Select)
- * 12. T_DIN     -> PE14 (XPT2046 Touch MOSI)
- * 13. T_DO      -> PE13 (XPT2046 Touch MISO, Pull-up)
- * 14. T_IRQ     -> PE12 (XPT2046 Touch IRQ, Active LOW, Pull-up)
- *
- * Inter-MCU UART2 (Protocol v2 @ 115200 8N1):
- *  - PA2        -> USART2_TX
- *  - PA3        -> USART2_RX
+ *  - HSE Crystal:   PH0/PH1 = 12 MHz (PLL: M=6, N=168, P=2 -> 168 MHz, Q=7 -> 48 MHz)
+ *  - POWER_HOLD:    PD0 (Output HIGH immediately on boot), BTN_POWER = PD1
+ *  - HEARTBEAT LED: PE1 (Output PP, 1 Hz blink)
+ *  - Gimbals ADC1:  PA0=R_V(Pitch), PA1=R_H(Roll), PA2=L_V(Thr), PA3=L_H(Yaw)
+ *  - Pots & Bat:    PB0=POT_S1(IN8), PA6=POT_S2(IN6), PC0=MAIN_BAT_SENSE(IN10)
+ *  - Switches:      SA=PC13, SB=PE15(L)/PA5(H), SC=PE0(L)/PD11(H),
+ *                   SD=PE8, SE=PE7, SF=PA10
+ *  - INT RF (ELRS): USART1 PB6(TX)/PB7(RX) @ 420kbps, PB1=BOOT(H), PC4=PWR_EN(H)
+ *  - EXT RF:        USART6 PC6(TX)/PC7(RX) @ 420kbps, PD8=EXT_RF_EN(H)
+ *  - AUX/HMI UART:  USART3 PB10(AUX_TX)/PB11(AUX_RX) @ 460800 8N1 (Protocol v2)
+ *  - Haptic/Audio:  PB3=HAPTIC_MOTOR_CTRL(LOW), PE12=AUDIO_AMP_MUTE(LOW)
+ *  - SD Card:       Not populated (PB12..PB15, PD9 left High-Z)
  * ========================================================================== */
 
-#define TFT_CS_PORT     GPIOB
-#define TFT_CS_PIN      GPIO_PIN_12
+#define HEARTBEAT_PORT  GPIOE
+#define HEARTBEAT_PIN   GPIO_PIN_1
+#define PWR_HOLD_PORT   GPIOD
+#define PWR_HOLD_PIN    GPIO_PIN_0
+
+#define TFT_CS_PORT     GPIOA
+#define TFT_CS_PIN      GPIO_PIN_15
 #define TFT_RST_PORT    GPIOD
-#define TFT_RST_PIN     GPIO_PIN_8
-#define TFT_DC_PORT     GPIOD
-#define TFT_DC_PIN      GPIO_PIN_9
+#define TFT_RST_PIN     GPIO_PIN_12
+#define TFT_DC_PORT     GPIOC
+#define TFT_DC_PIN      GPIO_PIN_11
 #define TFT_LED_PORT    GPIOD
 #define TFT_LED_PIN     GPIO_PIN_10
 
@@ -57,16 +57,13 @@ void _init(void) {}
 void _fini(void) {}
 
 /* Place the 20 KiB LVGL partial draw buffer in CCMRAM (64 KiB available) */
-__attribute__((section(".ccmram"), aligned(8)))
-static uint8_t lvgl_draw_buffer[TYVOR_DISPLAY_BUFFER_BYTES];
-
-discovery_demo_t tyvor_discovery_demo;
+static discovery_demo_t tyvor_discovery_demo_inst;
+#define tyvor_discovery_demo tyvor_discovery_demo_inst
 volatile uint32_t tyvor_tft_diag[32];
-static tyvor_ui321_t oxbot_ui;
-static lv_indev_t *touch_indev;
 static SPI_HandleTypeDef hspi2;
 static ADC_HandleTypeDef hadc1;
-static UART_HandleTypeDef huart2;
+static UART_HandleTypeDef huart1;
+static UART_HandleTypeDef huart3;
 static UART_HandleTypeDef huart6;
 static IWDG_HandleTypeDef hiwdg;
 
@@ -507,9 +504,8 @@ static void lvgl_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
             touch_down = 0;
             int dx = touch_last_x - touch_start_x;
             int dy = touch_last_y - touch_start_y;
-            if (abs(dx) > 35 || abs(dy) > 35) {
-                tyvor_ui321_gesture(&oxbot_ui, dx, dy);
-            }
+            (void)dx;
+            (void)dy;
         }
         data->point.x = touch_last_x;
         data->point.y = touch_last_y;
@@ -518,7 +514,7 @@ static void lvgl_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
 }
 
 /* ============================================================================
- * USART2 (PA2/PA3) PROTOCOL V2 BRIDGE
+ * USART3 (PB10 AUX_TX / PB11 AUX_RX) PROTOCOL V2 BRIDGE
  * ========================================================================== */
 static int uart_tx_start(void *ctx, const uint8_t *bytes, uint16_t n) {
     (void)ctx;
@@ -529,9 +525,9 @@ static int uart_tx_start(void *ctx, const uint8_t *bytes, uint16_t n) {
     tx_index = 0;
     tx_length = n;
     tx_busy = 1;
-    __HAL_UART_CLEAR_FLAG(&huart2, UART_FLAG_TC);
+    __HAL_UART_CLEAR_FLAG(&huart3, UART_FLAG_TC);
     __DMB();
-    __HAL_UART_ENABLE_IT(&huart2, UART_IT_TXE);
+    __HAL_UART_ENABLE_IT(&huart3, UART_IT_TXE);
     __set_PRIMASK(mask);
     return 0;
 }
@@ -542,8 +538,8 @@ static void uart_tx_abort(void *ctx) {
     (void)ctx;
     uint32_t mask = __get_PRIMASK();
     __disable_irq();
-    __HAL_UART_DISABLE_IT(&huart2, UART_IT_TXE);
-    __HAL_UART_DISABLE_IT(&huart2, UART_IT_TC);
+    __HAL_UART_DISABLE_IT(&huart3, UART_IT_TXE);
+    __HAL_UART_DISABLE_IT(&huart3, UART_IT_TC);
     tx_busy = 0;
     tx_bytes = NULL;
     __DMB();
@@ -553,21 +549,16 @@ static void uart_tx_abort(void *ctx) {
 static int uart_write_cb(void *ctx, const uint8_t *bytes, uint16_t n) {
     (void)ctx;
     if (!bytes || !n || n > TYVOR_FRAME_MAX) return -1;
-    /* Feed Protocol v2 frame from Core Bridge into UI Endpoint AND physical USART2 TX */
-    (void)tyvor_ui_endpoint_feed(&ui_endpoint, bytes, n, board_millis());
+    /* Transmit Protocol v2 frame directly to ESP32-S3 over physical USART3 TX (PB10 AUX_TX) */
     (void)tyvor_async_tx_write(&tx_queue, bytes, n, board_millis());
     return (int)n;
 }
 
-static volatile int external_uart_peer = 0;
+static volatile int external_uart_peer = 1;
 
 static int ui_endpoint_write_cb(void *ctx, const uint8_t *bytes, uint16_t n) {
-    (void)ctx;
-    if (!bytes || !n || n > TYVOR_FRAME_MAX) return -1;
-    if (external_uart_peer) return (int)n;
-    /* Feed Protocol v2 frame from UI Endpoint into Core Bridge */
-    if (tyvor_core_bridge_feed(&uart_bridge, bytes, n, board_millis()) != 0) return -1;
-    return (int)n;
+    (void)ctx; (void)bytes; (void)n;
+    return 0;
 }
 
 static size_t uart_read_bytes_local(uint8_t *bytes, size_t cap, int *err) {
@@ -589,27 +580,28 @@ static size_t uart_read_bytes_local(uint8_t *bytes, size_t cap, int *err) {
     return used;
 }
 
-void USART2_IRQHandler(void) {
-    uint32_t sr = USART2->SR;
+void USART3_IRQHandler(void) {
+    uint32_t sr = USART3->SR;
     if (sr & (USART_SR_RXNE | USART_SR_ORE | USART_SR_FE | USART_SR_NE | USART_SR_PE)) {
-        uint8_t b = (uint8_t)USART2->DR;
-        if (sr & (USART_SR_ORE | USART_SR_FE | USART_SR_NE | USART_SR_PE)) {
-            if (!rx_loss) rx_loss = 1;
-        } else {
+        uint8_t b = (uint8_t)USART3->DR;
+        if (!(sr & (USART_SR_FE | USART_SR_NE | USART_SR_PE))) {
             uint16_t next = (uint16_t)((rx_head + 1u) & 255u);
-            if (next == rx_tail) rx_loss = 2;
-            else { rx_ring[rx_head] = b; __DMB(); rx_head = next; }
+            if (next != rx_tail) {
+                rx_ring[rx_head] = b;
+                __DMB();
+                rx_head = next;
+            }
         }
     }
-    if ((USART2->SR & USART_SR_TXE) && (USART2->CR1 & USART_CR1_TXEIE)) {
-        if (tx_busy && tx_index < tx_length) USART2->DR = tx_bytes[tx_index++];
+    if ((USART3->SR & USART_SR_TXE) && (USART3->CR1 & USART_CR1_TXEIE)) {
+        if (tx_busy && tx_index < tx_length) USART3->DR = tx_bytes[tx_index++];
         if (tx_index >= tx_length) {
-            __HAL_UART_DISABLE_IT(&huart2, UART_IT_TXE);
-            __HAL_UART_ENABLE_IT(&huart2, UART_IT_TC);
+            __HAL_UART_DISABLE_IT(&huart3, UART_IT_TXE);
+            __HAL_UART_ENABLE_IT(&huart3, UART_IT_TC);
         }
     }
-    if ((USART2->SR & USART_SR_TC) && (USART2->CR1 & USART_CR1_TCIE)) {
-        __HAL_UART_DISABLE_IT(&huart2, UART_IT_TC);
+    if ((USART3->SR & USART_SR_TC) && (USART3->CR1 & USART_CR1_TCIE)) {
+        __HAL_UART_DISABLE_IT(&huart3, UART_IT_TC);
         __DMB();
         tx_busy = 0;
     }
@@ -641,6 +633,22 @@ static const uint16_t crsf_rate_period_ms[4] = {20u, 7u, 4u, 2u}; /* 50/150/250/
 
 static volatile uint32_t crsf_raw_rx_bytes = 0;
 
+void USART1_IRQHandler(void) {
+    uint32_t sr = USART1->SR;
+    if (sr & (USART_SR_RXNE | USART_SR_ORE | USART_SR_FE | USART_SR_NE | USART_SR_PE)) {
+        uint8_t b = (uint8_t)USART1->DR;
+        crsf_raw_rx_bytes++;
+        if (!(sr & (USART_SR_ORE | USART_SR_FE | USART_SR_NE | USART_SR_PE))) {
+            uint16_t next = (uint16_t)((crsf_rx_head + 1u) & 255u);
+            if (next != crsf_rx_tail) {
+                crsf_rx_ring[crsf_rx_head] = b;
+                __DMB();
+                crsf_rx_head = next;
+            }
+        }
+    }
+}
+
 void USART6_IRQHandler(void) {
     uint32_t sr = USART6->SR;
     if (sr & (USART_SR_RXNE | USART_SR_ORE | USART_SR_FE | USART_SR_NE | USART_SR_PE)) {
@@ -660,11 +668,13 @@ void USART6_IRQHandler(void) {
 static int crsf_uart_tx(void *ctx, const uint8_t *bytes, size_t len) {
     (void)ctx;
     if (!bytes || !len) return -1;
-    return (HAL_UART_Transmit(&huart6, (uint8_t *)bytes, (uint16_t)len, 5) == HAL_OK) ? 0 : -1;
+    int ok1 = (HAL_UART_Transmit(&huart1, (uint8_t *)bytes, (uint16_t)len, 5) == HAL_OK) ? 0 : -1;
+    int ok6 = (HAL_UART_Transmit(&huart6, (uint8_t *)bytes, (uint16_t)len, 5) == HAL_OK) ? 0 : -1;
+    return (ok1 == 0 || ok6 == 0) ? 0 : -1;
 }
 
 /* ============================================================================
- * CLOCK + GPIO + SPI2 + UART2 INITIALIZATION
+ * CLOCK (12 MHz HSE -> 168 MHz) + GPIO + ADC1 + USART1/3/6 INITIALIZATION
  * ========================================================================== */
 static int try_clock_hse(uint32_t hse_state) {
     RCC_OscInitTypeDef osc = {0};
@@ -672,8 +682,9 @@ static int try_clock_hse(uint32_t hse_state) {
     osc.HSEState = hse_state;
     osc.PLL.PLLState = RCC_PLL_ON;
     osc.PLL.PLLSource = RCC_PLLSOURCE_HSE;
-    osc.PLL.PLLM = 8;
-    osc.PLL.PLLN = 336;
+    /* 12 MHz HSE / 6 = 2 MHz -> * 168 = 336 MHz VCO -> / 2 = 168 MHz SYSCLK, / 7 = 48 MHz USB */
+    osc.PLL.PLLM = 6;
+    osc.PLL.PLLN = 168;
     osc.PLL.PLLP = RCC_PLLP_DIV2;
     osc.PLL.PLLQ = 7;
     return HAL_RCC_OscConfig(&osc) == HAL_OK ? 0 : -1;
@@ -683,10 +694,26 @@ static int hardware_init(void) {
     if (HAL_Init() != HAL_OK) return -1;
     HAL_NVIC_SetPriority(SysTick_IRQn, 0, 0);
 
+    /* Immediately latch POWER_HOLD (PD0 = HIGH) so soft-power board stays ON */
+    __HAL_RCC_GPIOD_CLK_ENABLE();
+    __HAL_RCC_GPIOE_CLK_ENABLE();
+    GPIO_InitTypeDef g = {0};
+    g.Pin = PWR_HOLD_PIN;
+    g.Mode = GPIO_MODE_OUTPUT_PP;
+    g.Pull = GPIO_NOPULL;
+    g.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(PWR_HOLD_PORT, &g);
+    HAL_GPIO_WritePin(PWR_HOLD_PORT, PWR_HOLD_PIN, GPIO_PIN_SET);
+
+    /* Configure HEARTBEAT LED (PE1) early so boot/fault status is always visible */
+    g.Pin = HEARTBEAT_PIN;
+    HAL_GPIO_Init(HEARTBEAT_PORT, &g);
+    HAL_GPIO_WritePin(HEARTBEAT_PORT, HEARTBEAT_PIN, GPIO_PIN_SET);
+
     __HAL_RCC_PWR_CLK_ENABLE();
     __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE1);
 
-    /* Try 8MHz Crystal (X2), then 8MHz ST-LINK MCO Bypass, then 16MHz HSI PLL */
+    /* Try 12 MHz Crystal (Y1 on PH0/PH1), then bypass, then 16 MHz HSI PLL fallback */
     if (try_clock_hse(RCC_HSE_ON) != 0 && try_clock_hse(RCC_HSE_BYPASS) != 0) {
         RCC_OscInitTypeDef osc = {0};
         osc.OscillatorType = RCC_OSCILLATORTYPE_HSI;
@@ -694,8 +721,8 @@ static int hardware_init(void) {
         osc.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
         osc.PLL.PLLState = RCC_PLL_ON;
         osc.PLL.PLLSource = RCC_PLLSOURCE_HSI;
-        osc.PLL.PLLM = 16;
-        osc.PLL.PLLN = 336;
+        osc.PLL.PLLM = 8;
+        osc.PLL.PLLN = 168;
         osc.PLL.PLLP = RCC_PLLP_DIV2;
         osc.PLL.PLLQ = 7;
         if (HAL_RCC_OscConfig(&osc) != HAL_OK) return -2;
@@ -716,161 +743,95 @@ static int hardware_init(void) {
 
     __HAL_RCC_GPIOA_CLK_ENABLE();
     __HAL_RCC_GPIOB_CLK_ENABLE();
+    __HAL_RCC_GPIOC_CLK_ENABLE();
     __HAL_RCC_GPIOD_CLK_ENABLE();
     __HAL_RCC_GPIOE_CLK_ENABLE();
-    __HAL_RCC_SPI2_CLK_ENABLE();
-    __HAL_RCC_USART2_CLK_ENABLE();
+    __HAL_RCC_ADC1_CLK_ENABLE();
+    __HAL_RCC_USART1_CLK_ENABLE();
+    __HAL_RCC_USART3_CLK_ENABLE();
+    __HAL_RCC_USART6_CLK_ENABLE();
 
-    /* 15-pin Short-Circuit Matrix Probe across P1 soldered region */
-    static const struct { GPIO_TypeDef *port; uint16_t pin; } pmap[15] = {
-        {GPIOB, GPIO_PIN_12}, /*  0: Pin 3  CS    */
-        {GPIOD, GPIO_PIN_8 }, /*  1: Pin 4  RESET */
-        {GPIOD, GPIO_PIN_9 }, /*  2: Pin 5  DC    */
-        {GPIOB, GPIO_PIN_15}, /*  3: Pin 6  MOSI  */
-        {GPIOB, GPIO_PIN_13}, /*  4: Pin 7  SCK   */
-        {GPIOD, GPIO_PIN_10}, /*  5: Pin 8  LED   */
-        {GPIOB, GPIO_PIN_14}, /*  6: Pin 9  MISO  */
-        {GPIOB, GPIO_PIN_10}, /*  7: Pin 10 T_CLK */
-        {GPIOE, GPIO_PIN_15}, /*  8: Pin 11 T_CS  */
-        {GPIOE, GPIO_PIN_14}, /*  9: Pin 12 T_DIN */
-        {GPIOE, GPIO_PIN_13}, /* 10: Pin 13 T_DO  */
-        {GPIOE, GPIO_PIN_12}, /* 11: Pin 14 T_IRQ */
-        {GPIOB, GPIO_PIN_11}, /* 12: Neighbor PB11 */
-        {GPIOE, GPIO_PIN_11}, /* 13: Neighbor PE11 */
-        {GPIOD, GPIO_PIN_11}, /* 14: Neighbor PD11 */
-    };
-    GPIO_InitTypeDef g = {0};
-    for (unsigned k = 0; k < 15; ++k) {
-        /* Test driving HIGH against PULLDOWN */
-        g.Mode = GPIO_MODE_INPUT;
-        g.Speed = GPIO_SPEED_FREQ_HIGH;
-        g.Pull = GPIO_PULLDOWN;
-        g.Pin = GPIO_PIN_10 | GPIO_PIN_11 | GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_14 | GPIO_PIN_15;
-        HAL_GPIO_Init(GPIOB, &g);
-        g.Pin = GPIO_PIN_8 | GPIO_PIN_9 | GPIO_PIN_10 | GPIO_PIN_11;
-        HAL_GPIO_Init(GPIOD, &g);
-        g.Pin = GPIO_PIN_11 | GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_14 | GPIO_PIN_15;
-        HAL_GPIO_Init(GPIOE, &g);
-
-        g.Mode = GPIO_MODE_OUTPUT_PP;
-        g.Pull = GPIO_NOPULL;
-        g.Pin = pmap[k].pin;
-        HAL_GPIO_Init(pmap[k].port, &g);
-        pmap[k].port->BSRR = pmap[k].pin;
-        for (volatile unsigned d = 0; d < 400; ++d) __NOP();
-        uint16_t hi_mask = 0;
-        for (unsigned m = 0; m < 15; ++m) {
-            if (pmap[m].port->IDR & pmap[m].pin) hi_mask |= (uint16_t)(1u << m);
-        }
-
-        /* Test driving LOW against PULLUP */
-        g.Mode = GPIO_MODE_INPUT;
-        g.Pull = GPIO_PULLUP;
-        g.Pin = GPIO_PIN_10 | GPIO_PIN_11 | GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_14 | GPIO_PIN_15;
-        HAL_GPIO_Init(GPIOB, &g);
-        g.Pin = GPIO_PIN_8 | GPIO_PIN_9 | GPIO_PIN_10 | GPIO_PIN_11;
-        HAL_GPIO_Init(GPIOD, &g);
-        g.Pin = GPIO_PIN_11 | GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_14 | GPIO_PIN_15;
-        HAL_GPIO_Init(GPIOE, &g);
-
-        g.Mode = GPIO_MODE_OUTPUT_PP;
-        g.Pull = GPIO_NOPULL;
-        g.Pin = pmap[k].pin;
-        HAL_GPIO_Init(pmap[k].port, &g);
-        pmap[k].port->BSRR = (uint32_t)pmap[k].pin << 16;
-        for (volatile unsigned d = 0; d < 400; ++d) __NOP();
-        uint16_t lo_mask = 0;
-        for (unsigned m = 0; m < 15; ++m) {
-            if (!(pmap[m].port->IDR & pmap[m].pin)) lo_mask |= (uint16_t)(1u << m);
-        }
-        tyvor_tft_diag[16 + k] = ((uint32_t)hi_mask << 16) | lo_mask;
-    }
-
-    /* Probe all 12 soldered pins with PULLDOWN and PULLUP to identify external pull-ups/loads */
-    g.Mode = GPIO_MODE_INPUT;
-    g.Speed = GPIO_SPEED_FREQ_HIGH;
-    g.Pull = GPIO_PULLDOWN;
-    g.Pin = GPIO_PIN_10 | GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_14 | GPIO_PIN_15;
-    HAL_GPIO_Init(GPIOB, &g);
-    g.Pin = GPIO_PIN_8 | GPIO_PIN_9 | GPIO_PIN_10;
-    HAL_GPIO_Init(GPIOD, &g);
-    g.Pin = GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_14 | GPIO_PIN_15;
-    HAL_GPIO_Init(GPIOE, &g);
-    HAL_Delay(2);
-    tyvor_tft_diag[8]  = GPIOB->IDR;
-    tyvor_tft_diag[9]  = GPIOD->IDR;
-    tyvor_tft_diag[10] = GPIOE->IDR;
-
-    g.Pull = GPIO_PULLUP;
-    g.Pin = GPIO_PIN_10 | GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_14 | GPIO_PIN_15;
-    HAL_GPIO_Init(GPIOB, &g);
-    g.Pin = GPIO_PIN_8 | GPIO_PIN_9 | GPIO_PIN_10;
-    HAL_GPIO_Init(GPIOD, &g);
-    g.Pin = GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_14 | GPIO_PIN_15;
-    HAL_GPIO_Init(GPIOE, &g);
-    HAL_Delay(2);
-    tyvor_tft_diag[11] = GPIOB->IDR;
-    tyvor_tft_diag[12] = GPIOD->IDR;
-    tyvor_tft_diag[13] = GPIOE->IDR;
     (void)scan_all_pinouts;
+    (void)hspi2;
 
-    /* Discovery LEDs (PD12..PD15) + TFT control pins (PD8=RST, PD9=DC, PD10=LED) */
-    g.Pin = DISCOVERY_LED_MASK | TFT_RST_PIN | TFT_DC_PIN | TFT_LED_PIN;
+    /* SD Card SPI2 (PB12=CS, PB13=SCK, PB14=MISO, PB15=MOSI, PD9=SD_DETECT_N) */
+    tyvor_sd_init_gpio_spi();
+
+    /* Safe Control Outputs:
+     * - PB1  = INT_RF_BOOT (HIGH = normal ELRS boot)
+     * - PB3  = HAPTIC_MOTOR_CTRL (LOW = motor OFF)
+     * - PC4  = INT_RF_POWER_EN (HIGH = power internal ELRS TX)
+     * - PD8  = RESERVED_EXT_RF_EN (HIGH)
+     * - PE12 = AUDIO_AMP_MUTE (LOW) */
     g.Mode = GPIO_MODE_OUTPUT_PP;
     g.Pull = GPIO_NOPULL;
-    g.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+    g.Speed = GPIO_SPEED_FREQ_LOW;
+
+    g.Pin = GPIO_PIN_1 | GPIO_PIN_3;
+    HAL_GPIO_Init(GPIOB, &g);
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_RESET);
+
+    g.Pin = GPIO_PIN_4;
+    HAL_GPIO_Init(GPIOC, &g);
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_4, GPIO_PIN_SET);
+
+    g.Pin = GPIO_PIN_8;
+    HAL_GPIO_Init(GPIOD, &g);
+    HAL_GPIO_WritePin(GPIOD, GPIO_PIN_8, GPIO_PIN_SET);
+
+    g.Pin = GPIO_PIN_12;
+    HAL_GPIO_Init(GPIOE, &g);
+    HAL_GPIO_WritePin(GPIOE, GPIO_PIN_12, GPIO_PIN_RESET);
+
+    /* Switches, Buttons, Trims & Encoder (Active-LOW with Internal Pull-Up):
+     * - GPIOA: PA5 (SW_SB_H), PA10 (SW_SF)
+     * - GPIOB: PB5 (USB_CHARGE_STATUS)
+     * - GPIOC: PC1 (TRIM_T1_INC), PC2 (TRIM_T3_INC), PC3 (TRIM_T3_DEC), PC5 (BTN_EXIT), PC13 (SW_SA)
+     * - GPIOD: PD1 (BTN_POWER), PD2 (BTN_TELE), PD3 (BTN_PAGE_LEFT), PD7 (BTN_PAGE_RIGHT),
+     *          PD11 (SW_SC_H), PD14 (BTN_ENTER), PD15 (TRIM_T1_DEC)
+     * - GPIOE: PE0 (SW_SC_L), PE2..PE5 (TRIM_T4/T2), PE7 (SW_SE), PE8 (SW_SD),
+     *          PE9 (ENCODER_A), PE10 (BTN_SYS), PE11 (BTN_MODEL), PE14 (ENCODER_B), PE15 (SW_SB_L) */
+    g.Mode = GPIO_MODE_INPUT;
+    g.Pull = GPIO_PULLUP;
+
+    g.Pin = GPIO_PIN_5 | GPIO_PIN_10;
+    HAL_GPIO_Init(GPIOA, &g);
+
+    g.Pin = GPIO_PIN_5;
+    HAL_GPIO_Init(GPIOB, &g);
+
+    g.Pin = GPIO_PIN_1 | GPIO_PIN_2 | GPIO_PIN_3 | GPIO_PIN_5 | GPIO_PIN_13;
+    HAL_GPIO_Init(GPIOC, &g);
+
+    g.Pin = GPIO_PIN_1 | GPIO_PIN_2 | GPIO_PIN_3 | GPIO_PIN_7 | GPIO_PIN_11 | GPIO_PIN_14 | GPIO_PIN_15;
     HAL_GPIO_Init(GPIOD, &g);
 
-    /* User Button PA0 */
-    g.Pin = GPIO_PIN_0;
-    g.Mode = GPIO_MODE_INPUT;
+    g.Pin = GPIO_PIN_0 | GPIO_PIN_2 | GPIO_PIN_3 | GPIO_PIN_4 | GPIO_PIN_5 |
+            GPIO_PIN_7 | GPIO_PIN_8 | GPIO_PIN_9 | GPIO_PIN_10 | GPIO_PIN_11 |
+            GPIO_PIN_14 | GPIO_PIN_15;
+    HAL_GPIO_Init(GPIOE, &g);
+
+    /* USB_VBUS_SENSE (PA9): Floating input */
+    g.Pin = GPIO_PIN_9;
     g.Pull = GPIO_NOPULL;
     HAL_GPIO_Init(GPIOA, &g);
 
-    /* GPIOB Outputs: TFT CS (PB12), MOSI (PB15) + Touch CLK (PB10) */
-    g.Pin = TFT_CS_PIN | TFT_MOSI_PIN | TOUCH_CLK_PIN;
-    g.Mode = GPIO_MODE_OUTPUT_PP;
-    g.Pull = GPIO_NOPULL;
-    g.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
-    HAL_GPIO_Init(GPIOB, &g);
-    TFT_CS_PORT->BSRR = TFT_CS_PIN;
-
-    /* GPIOB Inputs: TFT MISO (PB14) + Touch DO (PB13) */
-    g.Pin = TFT_MISO_PIN | TOUCH_DO_PIN;
-    g.Mode = GPIO_MODE_INPUT;
-    g.Pull = GPIO_PULLUP;
-    HAL_GPIO_Init(GPIOB, &g);
-    (void)hspi2;
-
-    /* GPIOE Outputs: TFT SCK (PE13) + Touch CS (PE15), Touch DIN (PE14) */
-    g.Pin = TFT_SCK_PIN | TOUCH_CS_PIN | TOUCH_DIN_PIN;
-    g.Mode = GPIO_MODE_OUTPUT_PP;
-    g.Pull = GPIO_NOPULL;
-    g.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
-    HAL_GPIO_Init(GPIOE, &g);
-    TOUCH_CS_PORT->BSRR = TOUCH_CS_PIN;
-    TFT_SCK_PORT->BSRR = (uint32_t)TFT_SCK_PIN << 16;
-
-    /* GPIOE Input: Touch IRQ (PE12) + Switches SA(PE5/PE4), SB(PE3/PE2), SC(PE1/PE0) on P2 + P1(PE7/PE8) with pull-up */
-    g.Pin = TOUCH_IRQ_PIN | GPIO_PIN_0 | GPIO_PIN_1 | GPIO_PIN_2 | GPIO_PIN_3 |
-            GPIO_PIN_4 | GPIO_PIN_5 | GPIO_PIN_7 | GPIO_PIN_8;
-    g.Mode = GPIO_MODE_INPUT;
-    g.Pull = GPIO_PULLUP;
-    HAL_GPIO_Init(GPIOE, &g);
-
-    /* GPIOB Input: Switches SD(PB9/PB8), SE(PB7/PB6), SF(PB5/PB4) on P2 with pull-up */
-    g.Pin = GPIO_PIN_4 | GPIO_PIN_5 | GPIO_PIN_6 | GPIO_PIN_7 | GPIO_PIN_8 | GPIO_PIN_9;
-    g.Mode = GPIO_MODE_INPUT;
-    g.Pull = GPIO_PULLUP;
-    HAL_GPIO_Init(GPIOB, &g);
-
-    /* Hardware Gimbal & Pot ADC1 Inputs on P1:
-     * PC0(IN10=Pot S1), PC3(IN13=Pot S2), PC1(IN11=Roll), PC2(IN12=Yaw), PC4(IN14=Pitch), PC5(IN15=Thr) */
-    __HAL_RCC_GPIOC_CLK_ENABLE();
-    __HAL_RCC_ADC1_CLK_ENABLE();
-    g.Pin = GPIO_PIN_0 | GPIO_PIN_1 | GPIO_PIN_2 | GPIO_PIN_3 | GPIO_PIN_4 | GPIO_PIN_5;
+    /* Analog Inputs (ADC1):
+     * - PA0=GIMBAL_R_V(IN0), PA1=GIMBAL_R_H(IN1), PA2=GIMBAL_L_V(IN2), PA3=GIMBAL_L_H(IN3)
+     * - PA4=AUDIO_ANALOG, PA6=POT_S2(IN6)
+     * - PB0=POT_S1(IN8)
+     * - PC0=MAIN_BAT_SENSE(IN10) */
     g.Mode = GPIO_MODE_ANALOG;
     g.Pull = GPIO_NOPULL;
+
+    g.Pin = GPIO_PIN_0 | GPIO_PIN_1 | GPIO_PIN_2 | GPIO_PIN_3 | GPIO_PIN_4 | GPIO_PIN_6;
+    HAL_GPIO_Init(GPIOA, &g);
+
+    g.Pin = GPIO_PIN_0;
+    HAL_GPIO_Init(GPIOB, &g);
+
+    g.Pin = GPIO_PIN_0;
     HAL_GPIO_Init(GPIOC, &g);
 
     hadc1.Instance = ADC1;
@@ -887,33 +848,53 @@ static int hardware_init(void) {
     hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
     (void)HAL_ADC_Init(&hadc1);
 
-    /* USART2: PA2 (TX), PA3 (RX) @ 115200 8N1 */
-    g.Pin = GPIO_PIN_2 | GPIO_PIN_3;
+    /* USART3: PB10 (AUX_TX), PB11 (AUX_RX) @ 460800 8N1 (Protocol v2 HMI Link) */
+    g.Pin = GPIO_PIN_10 | GPIO_PIN_11;
     g.Mode = GPIO_MODE_AF_PP;
     g.Pull = GPIO_PULLUP;
-    g.Speed = GPIO_SPEED_FREQ_LOW;
-    g.Alternate = GPIO_AF7_USART2;
-    HAL_GPIO_Init(GPIOA, &g);
+    g.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+    g.Alternate = GPIO_AF7_USART3;
+    HAL_GPIO_Init(GPIOB, &g);
 
-    huart2.Instance = USART2;
-    huart2.Init.BaudRate = 460800;
-    huart2.Init.WordLength = UART_WORDLENGTH_8B;
-    huart2.Init.StopBits = UART_STOPBITS_1;
-    huart2.Init.Parity = UART_PARITY_NONE;
-    huart2.Init.Mode = UART_MODE_TX_RX;
-    huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
-    huart2.Init.OverSampling = UART_OVERSAMPLING_16;
-    if (HAL_UART_Init(&huart2) == HAL_OK) {
+    huart3.Instance = USART3;
+    huart3.Init.BaudRate = 460800;
+    huart3.Init.WordLength = UART_WORDLENGTH_8B;
+    huart3.Init.StopBits = UART_STOPBITS_1;
+    huart3.Init.Parity = UART_PARITY_NONE;
+    huart3.Init.Mode = UART_MODE_TX_RX;
+    huart3.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+    huart3.Init.OverSampling = UART_OVERSAMPLING_16;
+    if (HAL_UART_Init(&huart3) == HAL_OK) {
         tyvor_async_tx_init(&tx_queue, uart_tx_start, uart_tx_state, uart_tx_abort, NULL);
-        HAL_NVIC_SetPriority(USART2_IRQn, 5, 0);
-        HAL_NVIC_EnableIRQ(USART2_IRQn);
-        __HAL_UART_ENABLE_IT(&huart2, UART_IT_RXNE);
-        __HAL_UART_ENABLE_IT(&huart2, UART_IT_ERR);
+        HAL_NVIC_SetPriority(USART3_IRQn, 5, 0);
+        HAL_NVIC_EnableIRQ(USART3_IRQn);
+        __HAL_UART_ENABLE_IT(&huart3, UART_IT_RXNE);
+        __HAL_UART_ENABLE_IT(&huart3, UART_IT_ERR);
     }
 
-    /* USART6: PC6 (TX -> ELRS RX), PC7 (RX -> ELRS TX) @ 420000 bps CRSFv2 */
-    __HAL_RCC_GPIOC_CLK_ENABLE();
-    __HAL_RCC_USART6_CLK_ENABLE();
+    /* USART1: PB6 (INT_RF_TX -> ELRS RX), PB7 (INT_RF_RX -> ELRS TX) @ 420000 bps CRSFv2 */
+    g.Pin = GPIO_PIN_6 | GPIO_PIN_7;
+    g.Mode = GPIO_MODE_AF_PP;
+    g.Pull = GPIO_PULLUP;
+    g.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+    g.Alternate = GPIO_AF7_USART1;
+    HAL_GPIO_Init(GPIOB, &g);
+
+    huart1.Instance = USART1;
+    huart1.Init.BaudRate = TYVOR_CRSF_BAUDRATE;
+    huart1.Init.WordLength = UART_WORDLENGTH_8B;
+    huart1.Init.StopBits = UART_STOPBITS_1;
+    huart1.Init.Parity = UART_PARITY_NONE;
+    huart1.Init.Mode = UART_MODE_TX_RX;
+    huart1.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+    huart1.Init.OverSampling = UART_OVERSAMPLING_16;
+    if (HAL_UART_Init(&huart1) == HAL_OK) {
+        HAL_NVIC_SetPriority(USART1_IRQn, 6, 0);
+        HAL_NVIC_EnableIRQ(USART1_IRQn);
+        __HAL_UART_ENABLE_IT(&huart1, UART_IT_RXNE);
+    }
+
+    /* USART6: PC6 (RESERVED_EXT_RF_TX), PC7 (RESERVED_EXT_RF_RX) @ 420000 bps CRSFv2 */
     g.Pin = GPIO_PIN_6 | GPIO_PIN_7;
     g.Mode = GPIO_MODE_AF_PP;
     g.Pull = GPIO_PULLUP;
@@ -935,9 +916,6 @@ static int hardware_init(void) {
         HAL_NVIC_EnableIRQ(USART6_IRQn);
         __HAL_UART_ENABLE_IT(&huart6, UART_IT_RXNE);
     }
-
-    /* Initialize TFT ILI9341 before starting IWDG */
-    ili9341_init();
 
     hiwdg.Instance = IWDG;
     hiwdg.Init.Prescaler = IWDG_PRESCALER_64;
@@ -977,6 +955,7 @@ static uint8_t stm32_qs_model_match = 0;
 static uint8_t stm32_qs_ext_tx = 0;
 static uint8_t stm32_qs_thr_lock = 1;
 static uint8_t stm32_qs_stick_mode = 2;
+static uint8_t stm32_ch_rev_mask = 0u; /* bit0=CH1, bit1=CH2, bit2=CH3, bit3=CH4, bit4=CH5 */
 static uint8_t stm32_active_model_idx = 0;
 static uint8_t stm32_pending_elrs_mask = 0; /* bit0=pwr, bit1=rate, bit2=tlm, bit3=mm */
 static uint8_t stm32_cal_cmd = 0; /* 0=none, 1=start, 2=save, 3=reset */
@@ -998,12 +977,7 @@ static uint8_t on_remote_ui_request(void *ctx, uint8_t opcode, uint8_t page) {
     ++uart_bridge.read_requests;
     if (opcode == TYVOR_REQ_PAGE) {
         if (page == 1) {
-            if (oxbot_ui.page != UI321_MODEL) tyvor_ui321_open(&oxbot_ui, UI321_MODEL);
             select_next_model();
-        } else if (page == 2) {
-            tyvor_ui321_action(&oxbot_ui, UI321_NEXT);
-            tyvor_discovery_demo.core.models.active.revision = (uint32_t)(oxbot_ui.page + 1u);
-            uart_bridge.last_read_ms = 0;
         }
     } else if (opcode == TYVOR_REQ_QUICKSET) {
         uint8_t group = page & 0xF0u;
@@ -1072,26 +1046,14 @@ static uint8_t on_remote_ui_request(void *ctx, uint8_t opcode, uint8_t page) {
             if (val == 1u) stm32_cal_cmd = 1u;      /* Start Cal */
             else if (val == 2u) stm32_cal_cmd = 2u; /* Save Cal */
             else stm32_cal_cmd = 3u;                /* Reset Default Cal */
+        } else if (group == 0xD0u) {
+            stm32_ch_rev_mask = (uint8_t)((stm32_ch_rev_mask & 0xF0u) | (val & 0x0Fu));
+        } else if (group == 0xE0u) {
+            stm32_ch_rev_mask = (uint8_t)((stm32_ch_rev_mask & 0x0Fu) | ((val & 0x01u) << 4));
         }
         uart_bridge.last_read_ms = 0;
     }
     return 0;
-}
-
-static void on_top_model_clicked(lv_event_t *e) {
-    (void)e;
-    if (oxbot_ui.page != UI321_MODEL) {
-        tyvor_ui321_open(&oxbot_ui, UI321_MODEL);
-    } else {
-        select_next_model();
-    }
-}
-
-static void on_body_clicked(lv_event_t *e) {
-    (void)e;
-    if (oxbot_ui.page == UI321_MODEL) {
-        select_next_model();
-    }
 }
 
 static uint16_t stm32_read_adc1_ch(uint32_t ch) {
@@ -1113,13 +1075,41 @@ static uint16_t stm32_read_adc1_ch(uint32_t ch) {
     return (uint16_t)(sum / 2u);
 }
 
+/* Probe if an analog pin has a real potentiometer (<10k) connected vs floating */
+static int stm32_probe_adc_pin_connected(GPIO_TypeDef *port, uint16_t pin_idx, uint32_t adc_ch, uint16_t *out_raw) {
+    uint32_t sh = (uint32_t)pin_idx * 2u;
+    port->MODER &= ~(3u << sh);                        /* Digital Input */
+    port->PUPDR = (port->PUPDR & ~(3u << sh)) | (1u << sh); /* Pull-Up */
+    for (volatile int d = 0; d < 40; ++d) __NOP();
+    port->MODER |= (3u << sh);                         /* Analog */
+    port->PUPDR &= ~(3u << sh);
+    uint16_t v_pu = stm32_read_adc1_ch(adc_ch);
+
+    port->MODER &= ~(3u << sh);                        /* Digital Input */
+    port->PUPDR = (port->PUPDR & ~(3u << sh)) | (2u << sh); /* Pull-Down */
+    for (volatile int d = 0; d < 40; ++d) __NOP();
+    port->MODER |= (3u << sh);                         /* Analog */
+    port->PUPDR &= ~(3u << sh);
+    uint16_t v_pd = stm32_read_adc1_ch(adc_ch);
+
+    int spread = (int)v_pu - (int)v_pd;
+    if (spread < 0) spread = -spread;
+    if (spread < 1300) {
+        *out_raw = stm32_read_adc1_ch(adc_ch);
+        return 1;
+    }
+    *out_raw = 2048u;
+    return 0;
+}
+
 static void stm32_poll_gimbal_adc(uint64_t now) {
-    static const uint32_t adc_chs[4] = {
-        ADC_CHANNEL_11, /* PC1 -> CH1 Roll */
-        ADC_CHANNEL_15, /* PC5 -> CH3 Throttle */
-        ADC_CHANNEL_14, /* PC4 -> CH2 Pitch */
-        ADC_CHANNEL_12  /* PC2 -> CH4 Yaw */
-    };
+    /* saolalink v1 / MAIN MCU AETR Gimbal Pinout:
+     * [0]=CH1 Roll     (PA1 = GIMBAL_R_H, ADC1_IN1)
+     * [1]=CH2 Pitch    (PA0 = GIMBAL_R_V, ADC1_IN0)
+     * [2]=CH3 Throttle (PA2 = GIMBAL_L_V, ADC1_IN2)
+     * [3]=CH4 Yaw      (PA3 = GIMBAL_L_H, ADC1_IN3) */
+    static const uint32_t adc_pa[4] = {ADC_CHANNEL_1, ADC_CHANNEL_0, ADC_CHANNEL_2, ADC_CHANNEL_3};
+    static const uint16_t pin_pa[4] = {1u, 0u, 2u, 3u};
     static int32_t filt[4] = {2048, 2048, 2048, 2048};
     static int32_t center_cal[4] = {2048, 2048, 2048, 2048};
     static int32_t min_cal[4] = {1500, 1500, 1500, 1500};
@@ -1148,7 +1138,7 @@ static void stm32_poll_gimbal_adc(uint64_t now) {
             if (cal_live_max[i] - cal_live_min[i] > 200) {
                 min_cal[i] = cal_live_min[i];
                 max_cal[i] = cal_live_max[i];
-                if (adc_chs[i] == ADC_CHANNEL_15) {
+                if (i == 2) {
                     center_cal[i] = (min_cal[i] + max_cal[i]) / 2;
                 }
             }
@@ -1163,21 +1153,25 @@ static void stm32_poll_gimbal_adc(uint64_t now) {
         }
     }
 
+    static const uint8_t hw_inv[4] = {1u, 0u, 0u, 1u};
     int16_t axes[4] = {0, 0, -1000, 0};
     for (int i = 0; i < 4; ++i) {
-        int is_thr = (adc_chs[i] == ADC_CHANNEL_15);
-        uint16_t raw = stm32_read_adc1_ch(adc_chs[i]);
+        int is_thr = (i == 2);
+        uint16_t raw = 2048u;
+        int has_pot = stm32_probe_adc_pin_connected(GPIOA, pin_pa[i], adc_pa[i], &raw);
+        if (!has_pot) {
+            axes[i] = is_thr ? -1000 : 0;
+            continue;
+        }
         if (!inited[i]) {
             inited[i] = 1;
             filt[i] = (int32_t)raw;
-            /* Auto-zero resting center for spring-centered axes (Roll, Pitch, Yaw) */
             if (!is_thr && raw >= 1500u && raw <= 2600u) {
                 center_cal[i] = (int32_t)raw;
                 min_cal[i] = center_cal[i] - 550;
                 max_cal[i] = center_cal[i] + 550;
             }
         } else {
-            /* Fast low-latency EMA filter (alpha = 5/8) for instant 60Hz stick response */
             filt[i] = (filt[i] * 3 + (int32_t)raw * 5) / 8;
         }
 
@@ -1190,7 +1184,7 @@ static void stm32_poll_gimbal_adc(uint64_t now) {
         if (f > max_cal[i]) max_cal[i] = (f > 4075) ? 4075 : f;
 
         int32_t c = center_cal[i];
-        int32_t db = is_thr ? 0 : 22; /* Center deadband for spring-centered sticks */
+        int32_t db = is_thr ? 0 : 22;
         int32_t v = 0;
         if (f < c - db) {
             int32_t span = (c - db) - min_cal[i];
@@ -1201,48 +1195,72 @@ static void stm32_poll_gimbal_adc(uint64_t now) {
             if (span < 120) span = 120;
             v = ((f - (c + db)) * 1000) / span;
         }
-        if (v < -1000) v = -1000;
-        if (v > 1000) v = 1000;
+        if (v <= -985) v = -1000;
+        if (v >= 985) v = 1000;
+        if (hw_inv[i]) v = -v;
+        if (stm32_ch_rev_mask & (1u << i)) v = -v;
         axes[i] = (int16_t)v;
     }
 
-    int pos1_low = (HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_5) == GPIO_PIN_RESET) ||
-                   (HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_7) == GPIO_PIN_RESET);
-    int pos3_low = (HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_4) == GPIO_PIN_RESET) ||
-                   (HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_8) == GPIO_PIN_RESET);
-    int8_t sw[2] = {
-        pos1_low ? 1 : 0, /* SA (PE5 on P2 / PE7 on P1) */
-        pos3_low ? 1 : 0  /* SB (PE4 on P2 / PE8 on P1) */
-    };
+    /* saolalink v1 Switches (Active-LOW with Pull-Up):
+     * SA: PC13 (2-pos), SB: PE15(L)/PA5(H) (3-pos), SC: PE0(L)/PD11(H) (3-pos),
+     * SD: PE8 (2-pos), SE: PE7 (2-pos), SF: PA10 (2-pos) */
+    int sa_low = (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_RESET);
+    int sb_l   = (HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_15) == GPIO_PIN_RESET);
+    int sb_h   = (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_5)  == GPIO_PIN_RESET);
+    int sc_l   = (HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_0)  == GPIO_PIN_RESET);
+    int sc_h   = (HAL_GPIO_ReadPin(GPIOD, GPIO_PIN_11) == GPIO_PIN_RESET);
+    int sd_low = (HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_8)  == GPIO_PIN_RESET);
+    int se_low = (HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_7)  == GPIO_PIN_RESET);
+    int sf_low = (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_10) == GPIO_PIN_RESET);
+
+    int8_t sw[2] = { sa_low ? 1 : 0, sc_h ? 1 : 0 };
     tyvor_input_sample_t sample = tyvor_bench_input(&tyvor_discovery_demo.core.models.active,
                                                     axes, sw, ++seq, now);
     (void)tyvor_core_input(&tyvor_discovery_demo.core, &sample, now);
     (void)tyvor_core_poll(&tyvor_discovery_demo.core, now);
 
-    /* CH5: 3-position Toggle Switch on P2 (PE5/PE4) or P1 (PE7/PE8) -> -1000 / 0 / +1000 */
-    int16_t ch5_val = pos1_low ? -1000 : (pos3_low ? 1000 : 0);
+    int16_t sw_sa = sa_low ? 1000 : -1000;
+    if (stm32_ch_rev_mask & (1u << 4)) sw_sa = (int16_t)(-sw_sa);
+    int16_t sw_sb = sb_l ? -1000 : (sb_h ? 1000 : 0);
+    int16_t sw_sc = sc_l ? -1000 : (sc_h ? 1000 : 0);
+    int16_t sw_sd = sd_low ? 1000 : -1000;
+    int16_t sw_se = se_low ? 1000 : -1000;
+    int16_t sw_sf = sf_low ? 1000 : -1000;
 
-    /* CH6: Auxiliary Rotary Potentiometer on PC0 (ADC1_IN10, Pin 4 Inner on P1 -> -1000..+1000) */
-    static int32_t pot_filt = 2048;
-    static uint8_t pot_inited = 0;
-    uint16_t pot_raw = stm32_read_adc1_ch(ADC_CHANNEL_10);
-    if (!pot_inited) {
-        pot_inited = 1;
-        pot_filt = (int32_t)pot_raw;
+    /* CH6: POT_S1 on PB0 (ADC1_IN8) */
+    static int32_t pot1_filt = 2048;
+    static uint8_t pot1_inited = 0;
+    uint16_t pot1_raw = 2048u;
+    int32_t ch6_v = 0;
+    if (stm32_probe_adc_pin_connected(GPIOB, 0u, ADC_CHANNEL_8, &pot1_raw)) {
+        if (!pot1_inited) { pot1_inited = 1; pot1_filt = (int32_t)pot1_raw; }
+        else { pot1_filt = (pot1_filt * 3 + (int32_t)pot1_raw * 5) / 8; }
+        ch6_v = stm32_clamp_ch(((pot1_filt - 2048) * 1000) / 1980);
     } else {
-        pot_filt = (pot_filt * 3 + (int32_t)pot_raw * 5) / 8;
+        pot1_inited = 0;
     }
-    int32_t ch6_v = ((pot_filt - 2048) * 1000) / 1980;
-    if (ch6_v < -1000) ch6_v = -1000;
-    if (ch6_v > 1000) ch6_v = 1000;
 
-    g_stm32_ch5_val = ch5_val;
+    /* CH9: POT_S2 on PA6 (ADC1_IN6) */
+    static int32_t pot2_filt = 2048;
+    static uint8_t pot2_inited = 0;
+    uint16_t pot2_raw = 2048u;
+    int16_t pot_s2 = 0;
+    if (stm32_probe_adc_pin_connected(GPIOA, 6u, ADC_CHANNEL_6, &pot2_raw)) {
+        if (!pot2_inited) { pot2_inited = 1; pot2_filt = (int32_t)pot2_raw; }
+        else { pot2_filt = (pot2_filt * 3 + (int32_t)pot2_raw * 5) / 8; }
+        pot_s2 = stm32_clamp_ch(((pot2_filt - 2048) * 1000) / 1980);
+    } else {
+        pot2_inited = 0;
+    }
+
+    g_stm32_ch5_val = sw_sa;
     g_stm32_ch6_val = (int16_t)ch6_v;
 
     /* Compute full 8-channel Transmitter Output (CRU / QUAD / FIXED / VTAIL) for CRSFv2 TX */
     int16_t rol = axes[0];
-    int16_t pit = (stm32_qs_stick_mode == 1u) ? axes[1] : axes[2];
-    int16_t thr = (stm32_qs_stick_mode == 1u) ? axes[2] : axes[1];
+    int16_t pit = (stm32_qs_stick_mode == 1u) ? axes[2] : axes[1];
+    int16_t thr = (stm32_qs_stick_mode == 1u) ? axes[1] : axes[2];
     int16_t yaw = axes[3];
     int16_t sa  = g_stm32_ch5_val;
     int16_t sb  = g_stm32_ch6_val;
@@ -1279,54 +1297,6 @@ static void stm32_poll_gimbal_adc(uint64_t now) {
         out2 = -1000;
     }
 
-    /* Read 6 Physical Switches on Header P2 (-1000 / 0 / +1000 each):
-     * SA: Col 7 (PE5/PE4), SB: Col 8 (PE3/PE2), SC: Col 9 (PE1/PE0)
-     * SD: Col 10 (PB9/PB8), SE: Col 12 (PB7/PB6), SF: Col 13 (PB5/PB4) */
-    int16_t sw_sa = pos1_low ? -1000 : (pos3_low ? 1000 : 0);
-    int16_t sw_sb = (HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_3) == GPIO_PIN_RESET) ? -1000 :
-                    ((HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_2) == GPIO_PIN_RESET) ? 1000 : 0);
-    int16_t sw_sc = (HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_1) == GPIO_PIN_RESET) ? -1000 :
-                    ((HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_0) == GPIO_PIN_RESET) ? 1000 : 0);
-    int16_t sw_sd = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_9) == GPIO_PIN_RESET) ? -1000 :
-                    ((HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_8) == GPIO_PIN_RESET) ? 1000 : 0);
-    int16_t sw_se = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_7) == GPIO_PIN_RESET) ? -1000 :
-                    ((HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_6) == GPIO_PIN_RESET) ? 1000 : 0);
-    int16_t sw_sf = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_5) == GPIO_PIN_RESET) ? -1000 :
-                    ((HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_4) == GPIO_PIN_RESET) ? 1000 : 0);
-
-    /* Pot S2 on PC3 (ADC1_IN13, Col 5 Outer on P1 -> auto-detect connection, 0% when open) */
-    static int32_t pot2_filt = 2048;
-    static uint8_t pot2_conn = 0;
-    GPIOC->MODER &= ~(3u << 6);                        /* PC3 Digital Input */
-    GPIOC->PUPDR = (GPIOC->PUPDR & ~(3u << 6)) | (1u << 6); /* Pull-Up */
-    for (volatile int d = 0; d < 40; ++d) __NOP();
-    GPIOC->MODER |= (3u << 6);                         /* Analog */
-    GPIOC->PUPDR &= ~(3u << 6);
-    uint16_t p2_pu = stm32_read_adc1_ch(ADC_CHANNEL_13);
-
-    GPIOC->MODER &= ~(3u << 6);                        /* PC3 Digital Input */
-    GPIOC->PUPDR = (GPIOC->PUPDR & ~(3u << 6)) | (2u << 6); /* Pull-Down */
-    for (volatile int d = 0; d < 40; ++d) __NOP();
-    GPIOC->MODER |= (3u << 6);                         /* Analog */
-    GPIOC->PUPDR &= ~(3u << 6);
-    uint16_t p2_pd = stm32_read_adc1_ch(ADC_CHANNEL_13);
-
-    int p2_spread = (int)p2_pu - (int)p2_pd;
-    if (p2_spread < 0) p2_spread = -p2_spread;
-    int16_t pot_s2 = 0;
-    if (p2_spread < 1200) {
-        uint16_t pot2_raw = stm32_read_adc1_ch(ADC_CHANNEL_13);
-        if (!pot2_conn) {
-            pot2_conn = 1;
-            pot2_filt = (int32_t)pot2_raw;
-        } else {
-            pot2_filt = (pot2_filt * 3 + (int32_t)pot2_raw * 5) / 8;
-        }
-        pot_s2 = stm32_clamp_ch(((pot2_filt - 2048) * 1000) / 1980);
-    } else {
-        pot2_conn = 0;
-    }
-
     g_stm32_ch5_val = sw_sa;
     g_stm32_ch6_val = (int16_t)ch6_v;
     /* Pure independent transmitter channels: CH7 = Switch SB, CH8 = Switch SC (functions set on Drone FC) */
@@ -1361,10 +1331,10 @@ static void stm32_poll_gimbal_adc(uint64_t now) {
             memcpy(tyvor_discovery_demo.core.models.active.name, "FM:RX BOUND", 11);
         } else {
             snprintf(tyvor_discovery_demo.core.models.active.name, TYVOR_MODEL_NAME_CAP,
-                     "FM:B%uW%u/%lu",
+                     "FM:B%uW%uQ%u",
                      (unsigned)(crsf_link.bind_param_id % 100u),
                      (unsigned)(crsf_link.wifi_param_id % 100u),
-                     (unsigned long)(crsf_link.rx_frames % 100u));
+                     (unsigned)(uart_bridge.read_requests % 100u));
         }
     } else if (crsf_raw_rx_bytes > 0u) {
         snprintf(tyvor_discovery_demo.core.models.active.name, TYVOR_MODEL_NAME_CAP,
@@ -1469,7 +1439,8 @@ static void service_core_and_uart(void) {
             crsf_cmd_sent = 1;
         }
     }
-    if (!crsf_cmd_sent && (stm32_qs_rf_on || crsf_link.binding_active || crsf_link.bind_seq_step > 0u)) {
+    if (!crsf_cmd_sent && crsf_link.wifi_seq_step == 0u && !crsf_link.wifi_active &&
+        (stm32_qs_rf_on || crsf_link.binding_active || crsf_link.bind_seq_step > 0u)) {
         uint16_t period = crsf_rate_period_ms[stm32_qs_rate_idx & 3u];
         if ((target - crsf_last_rc_ms) >= period) {
             crsf_last_rc_ms = target;
@@ -1493,6 +1464,8 @@ static void service_core_and_uart(void) {
         }
         (void)tyvor_bench_transport_receive(&uart_transport, rx_buf, rx_n, target, receive_core_cb, &uart_bridge);
     }
+    /* Keep USART2 locked on PD5 (TX) / PD6 (RX) so PA2/PA3 stay dedicated to Left Gimbal ADC! */
+
     /* Stream snapshot fragments at full 460800 bps speed (~1-2ms spacing instead of 10ms) */
     if (uart_bridge.response_active && uart_bridge.next_tx_ms > target + 2u) {
         uart_bridge.next_tx_ms = target;
@@ -1506,40 +1479,41 @@ static void service_core_and_uart(void) {
     }
     tyvor_async_tx_poll(&tx_queue, board_millis());
 
-    uint16_t leds = tyvor_discovery_demo.leds;
-    if (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_0) == GPIO_PIN_SET || touch_down) {
-        leds |= DISCOVERY_BLUE;
+    /* Poll SD Card hot-plug & mount state (PD9 SD_DETECT_N + SPI2) */
+    tyvor_sd_poll(target);
+
+    /* HEARTBEAT LED on PE1:
+     * - No SD card:      1 Hz steady blink (500ms ON / 500ms OFF)
+     * - SD READY (OK):   Double-pulse heartbeat (2 quick blinks every 1s)
+     * - SD ERROR:        Fast 5 Hz blink (100ms ON / 100ms OFF) */
+    uint8_t hb_on = 0;
+    uint32_t t_mod = (uint32_t)(target % 1000u);
+    if (g_tyvor_sd_info.state == TYVOR_SD_STATE_READY) {
+        hb_on = (t_mod < 100u || (t_mod >= 200u && t_mod < 300u)) ? 1u : 0u;
+    } else if (g_tyvor_sd_info.state == TYVOR_SD_STATE_ERROR) {
+        hb_on = ((target / 100u) & 1u) ? 1u : 0u;
+    } else {
+        hb_on = (t_mod < 500u) ? 1u : 0u;
     }
-    GPIOD->BSRR = ((uint32_t)(DISCOVERY_LED_MASK & ~leds) << 16) | (leds & DISCOVERY_LED_MASK);
+    HAL_GPIO_WritePin(HEARTBEAT_PORT, HEARTBEAT_PIN, hb_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
     (void)HAL_IWDG_Refresh(&hiwdg);
 }
 
 int main(void) {
+    (void)lvgl_tick_cb;
+    (void)ui_micros_cb;
+    (void)ili9341_init;
+    (void)tft_write_region;
+    (void)lvgl_touch_read_cb;
+    (void)select_next_model;
+
     if (hardware_init() != 0) {
-        __HAL_RCC_GPIOD_CLK_ENABLE();
-        GPIOD->BSRR = DISCOVERY_RED;
-        for (;;) __NOP();
+        __HAL_RCC_GPIOE_CLK_ENABLE();
+        for (;;) {
+            HAL_GPIO_TogglePin(HEARTBEAT_PORT, HEARTBEAT_PIN);
+            for (volatile uint32_t d = 0; d < 200000u; ++d) __NOP();
+        }
     }
-
-    lv_init();
-    lv_tick_set_cb(lvgl_tick_cb);
-
-    tyvor_ui321_port_t port = {NULL, 320, 240, tft_write_region, ui_micros_cb};
-    if (tyvor_ui321_init(&oxbot_ui, port, lvgl_draw_buffer, sizeof(lvgl_draw_buffer)) != 0) {
-        GPIOD->BSRR = DISCOVERY_RED;
-        for (;;) __NOP();
-    }
-
-    /* Make top-bar model label and body interactive for Oxbot Model Selection */
-    lv_obj_add_flag(oxbot_ui.top_model, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(oxbot_ui.top_model, on_top_model_clicked, LV_EVENT_CLICKED, NULL);
-    lv_obj_add_flag(oxbot_ui.body, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(oxbot_ui.body, on_body_clicked, LV_EVENT_CLICKED, NULL);
-
-    touch_indev = lv_indev_create();
-    lv_indev_set_type(touch_indev, LV_INDEV_TYPE_POINTER);
-    lv_indev_set_display(touch_indev, oxbot_ui.display);
-    lv_indev_set_read_cb(touch_indev, lvgl_touch_read_cb);
 
     /* Initialize Core TX15 in stationary SAFE mode (no auto-moving sticks!) */
     uint64_t now = board_millis();
@@ -1557,73 +1531,13 @@ int main(void) {
                                  UINT64_C(0x5459564F52554933),
                                  ui_endpoint_write_cb, NULL, now);
 
-    uint64_t next_ui_ms = now;
-    int btn_prev = 0;
-    uint64_t btn_down_ms = 0;
-    int btn_long_handled = 0;
-
     for (;;) {
         service_core_and_uart();
-        now = board_millis();
-
-        /* Handle PA0 Blue Button:
-         *  - Short press (< 450ms): Next Oxbot UI Page (HOME -> MODEL -> INPUTS -> MIXES -> OUTPUTS -> TELEMETRY -> SETTINGS -> QUICK -> CONNECTIONS)
-         *  - Hold (450ms..1600ms): Select / Switch Model (BENCH MODEL A <-> BENCH MODEL B)
-         *  - Long Hold (>= 1600ms): Toggle Stick Gimbal Test (SAFE stationary <-> MIXER live stick sweep)
-         */
-        int btn = HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_0) == GPIO_PIN_SET;
-        if (btn && !btn_prev) {
-            btn_down_ms = now;
-            btn_long_handled = 0;
-        } else if (btn && btn_long_handled == 1 && now - btn_down_ms >= 1600) {
-            btn_long_handled = 2;
-            tyvor_discovery_demo.mode = (tyvor_discovery_demo.mode == DISCOVERY_SAFE) ? DISCOVERY_MIXER : DISCOVERY_SAFE;
-            tyvor_ui321_open(&oxbot_ui, UI321_INPUTS);
-            tyvor_discovery_demo.core.models.active.revision = (uint32_t)(UI321_INPUTS + 1u);
-            uart_bridge.last_read_ms = 0;
-            lv_obj_invalidate(oxbot_ui.root);
-        } else if (btn && !btn_long_handled && now - btn_down_ms >= 450) {
-            btn_long_handled = 1;
-            if (oxbot_ui.page != UI321_MODEL) {
-                tyvor_ui321_open(&oxbot_ui, UI321_MODEL);
-            }
-            select_next_model();
-            lv_obj_invalidate(oxbot_ui.root);
-        } else if (!btn && btn_prev) {
-            if (!btn_long_handled && now - btn_down_ms >= 25) {
-                unsigned next_page = (oxbot_ui.page + 1u) % UI321_PAGE_COUNT;
-                tyvor_ui321_open(&oxbot_ui, next_page);
-                tyvor_discovery_demo.core.models.active.revision = (uint32_t)(oxbot_ui.page + 1u);
-                uart_bridge.last_read_ms = 0;
-                lv_obj_invalidate(oxbot_ui.root);
-            }
-        }
-        btn_prev = btn;
-
-        /* Only render local SPI2 TFT if no external ESP32-S3 UI peer is connected */
-        if (!external_uart_peer && now >= next_ui_ms) {
-            next_ui_ms = now + 33;
-            tyvor_ui321_view_t ui_view;
-            if (tyvor_ui321_project(&ui_endpoint.state, now, 0, now, &ui_view) == 0) {
-                tyvor_ui321_update(&oxbot_ui, &ui_view);
-            }
-            if (oxbot_ui.page == UI321_MODEL && oxbot_ui.field[3]) {
-                char sel_buf[64];
-                snprintf(sel_buf, sizeof(sel_buf),
-                         active_model_slot == 0
-                             ? "> [1] MODEL A (4 MIX)   [2] MODEL B"
-                             : "  [1] MODEL A         > [2] MODEL B (2 MIX)");
-                tyvor_ui321_text(oxbot_ui.field[3], sel_buf);
-                lv_obj_set_style_text_color(oxbot_ui.field[3], lv_color_hex(UI321_SUCCESS), 0);
-            }
-            (void)lv_timer_handler();
-            tyvor_ui321_frame(&oxbot_ui);
-        }
     }
 }
 
-void HardFault_Handler(void)  { GPIOD->BSRR = DISCOVERY_RED; for (;;) __NOP(); }
-void MemManage_Handler(void)  { GPIOD->BSRR = DISCOVERY_RED; for (;;) __NOP(); }
-void BusFault_Handler(void)   { GPIOD->BSRR = DISCOVERY_RED; for (;;) __NOP(); }
-void UsageFault_Handler(void) { GPIOD->BSRR = DISCOVERY_RED; for (;;) __NOP(); }
-void NMI_Handler(void)        { GPIOD->BSRR = DISCOVERY_RED; for (;;) __NOP(); }
+void HardFault_Handler(void)  { HEARTBEAT_PORT->BSRR = HEARTBEAT_PIN; for (;;) __NOP(); }
+void MemManage_Handler(void)  { HEARTBEAT_PORT->BSRR = HEARTBEAT_PIN; for (;;) __NOP(); }
+void BusFault_Handler(void)   { HEARTBEAT_PORT->BSRR = HEARTBEAT_PIN; for (;;) __NOP(); }
+void UsageFault_Handler(void) { HEARTBEAT_PORT->BSRR = HEARTBEAT_PIN; for (;;) __NOP(); }
+void NMI_Handler(void)        { HEARTBEAT_PORT->BSRR = HEARTBEAT_PIN; for (;;) __NOP(); }

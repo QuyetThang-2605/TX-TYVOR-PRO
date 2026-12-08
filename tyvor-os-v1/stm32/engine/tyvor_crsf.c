@@ -206,23 +206,23 @@ int tyvor_crsf_send_ping(tyvor_crsf_t *c) {
 int tyvor_crsf_poll(tyvor_crsf_t *c, uint64_t now_ms) {
     if (!c || !c->tx_fn) return 0;
 
-    /* 0. Non-colliding WiFi AP sequence (spaced 50ms apart so CRSFHandset never drops a frame) */
+    /* 0. Non-colliding WiFi AP sequence (spaced 100-200ms apart, RC paused during sequence) */
     if (c->wifi_seq_step > 0u && now_ms >= c->wifi_next_step_ms) {
         uint8_t wid = c->wifi_param_id ? c->wifi_param_id : 16u;
         if (c->wifi_seq_step == 1u) {
-            (void)tyvor_crsf_send_param_read(c, wid, 0u); /* Reset command state to lcsIdle */
+            (void)tyvor_crsf_send_param(c, wid, 1u); /* lcsClick = 1 -> triggers Enable WiFi */
             c->wifi_seq_step = 2u;
-            c->wifi_next_step_ms = now_ms + 50u;
+            c->wifi_next_step_ms = now_ms + 100u;
             return 1;
         } else if (c->wifi_seq_step == 2u) {
-            (void)tyvor_crsf_send_param(c, wid, 1u); /* lcsClick = 1 */
+            (void)tyvor_crsf_send_param(c, wid, 4u); /* lcsConfirmed = 4 -> confirms if asked */
             c->wifi_seq_step = 3u;
-            c->wifi_next_step_ms = now_ms + 50u;
+            c->wifi_next_step_ms = now_ms + 200u;
             return 1;
         } else if (c->wifi_seq_step == 3u) {
-            (void)tyvor_crsf_send_param(c, wid, 4u); /* lcsConfirmed = 4 */
+            (void)tyvor_crsf_send_param(c, wid, 1u); /* Backup lcsClick = 1 */
             c->wifi_seq_step = 4u;
-            c->wifi_next_step_ms = now_ms + 120u;
+            c->wifi_next_step_ms = now_ms + 150u;
             return 1;
         } else {
             (void)tyvor_crsf_send_param(c, wid, 4u); /* Backup lcsConfirmed = 4 */
@@ -231,10 +231,12 @@ int tyvor_crsf_poll(tyvor_crsf_t *c, uint64_t now_ms) {
         }
     }
 
-    /* Auto-exit WiFi/Bind mode when user finishes setup (module reboots & CRSF resumes, or RX binds) */
+    /* Auto-exit WiFi/Bind mode when user finishes setup (module reboots & CRSF resumes, or RX binds).
+     * Send a gentle 1Hz CRSF ping while in WiFi mode so the instant ELRS TX reboots back to RF,
+     * it replies -> live becomes 1 -> wifi_active clears immediately and RC transmission resumes! */
     if (c->wifi_active && c->wifi_seq_step == 0u && !c->wifi_pending) {
         int live = tyvor_crsf_telem_live(c, now_ms);
-        if (!live && (now_ms >= c->wifi_started_ms + 3000u)) {
+        if (!live && (now_ms >= c->wifi_started_ms + 2500u)) {
             c->wifi_saw_silence = 1u;
         }
         if ((c->wifi_saw_silence && live) ||
@@ -242,6 +244,10 @@ int tyvor_crsf_poll(tyvor_crsf_t *c, uint64_t now_ms) {
             ((c->telem.present & (TYVOR_T_LQ | TYVOR_T_RSSI)) && c->telem.values.lq > 0u)) {
             c->wifi_active = 0u;
             c->wifi_saw_silence = 0u;
+        } else if (now_ms >= c->wifi_started_ms + 2500u && now_ms >= c->wifi_next_step_ms) {
+            c->wifi_next_step_ms = now_ms + 1000u;
+            (void)tyvor_crsf_send_ping(c);
+            return 1;
         }
     }
 

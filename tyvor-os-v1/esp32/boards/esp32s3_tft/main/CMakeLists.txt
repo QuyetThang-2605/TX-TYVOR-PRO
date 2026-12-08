@@ -7,6 +7,9 @@ file(GLOB_RECURSE LVGL_SOURCES "${LVGL_ROOT}/src/*.c")
 idf_component_register(
     SRCS
         "main.c"
+        "tyvor_usb_hid.c"
+        "tyvor_storage.c"
+        "tyvor_keyboard.c"
         "${UI321}/ui.c"
         "${UI321}/ui_view.c"
         "${UI321}/ui_theme.c"
@@ -42,6 +45,7 @@ idf_component_register(
         esp_driver_uart
         esp_driver_gpio
         esp_driver_spi
+        esp_driver_i2c
         esp_adc
         esp_timer
         esp_psram
@@ -49,6 +53,8 @@ idf_component_register(
         esp_hw_support
         bootloader_support
         nvs_flash
+        espressif__esp_tinyusb
+        joltwallet__littlefs
 )
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
