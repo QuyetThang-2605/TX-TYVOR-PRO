@@ -112,82 +112,37 @@ static void on_qshade_action_cb(lv_event_t *e) {
 }
 
 static void f_build_quick_settings_page(lv_obj_t *p) {
-    f_build_top_header(p, 1, NULL);
+    (void)on_qshade_action_cb;
+    f_build_top_header(p, 0, NULL);
 
-    lv_obj_t *panel = f_rect(p, 14, 28, 292, 204, 0xFFFFFF, LV_OPA_COVER, 14, 1, 0x3B82F6);
-    f_label(panel, 12, 8, 130, os_lang_vi ? "Cai dat nhanh" : "Quick settings", &lv_font_montserrat_14, 0x0F172A, LV_TEXT_ALIGN_LEFT);
-
-    lv_obj_t *demo = f_rect(panel, 134, 8, 56, 18, 0xEFF6FF, LV_OPA_COVER, 9, 1, 0x3B82F6);
-    f_label(demo, 0, 2, 56, k_os_models[os_active_model].tab_name,
-            &lv_font_montserrat_12, 0x1D4ED8, LV_TEXT_ALIGN_CENTER);
-
-    lv_obj_t *usb_pill = f_rect(panel, 196, 8, 52, 18,
-                                (os_usb_mode == TYVOR_USB_MODE_SIM) ? 0x1D4ED8 : 0xEFF6FF,
-                                LV_OPA_COVER, 9, 1,
-                                (os_usb_mode == TYVOR_USB_MODE_SIM) ? 0x1D4ED8 : 0x3B82F6);
-    f_label(usb_pill, 0, 2, 52, (os_usb_mode == TYVOR_USB_MODE_SIM) ? "SIM" : "USB",
-            &lv_font_montserrat_12,
-            (os_usb_mode == TYVOR_USB_MODE_SIM) ? 0xFFFFFF : 0x1D4ED8,
-            LV_TEXT_ALIGN_CENTER);
-
-    lv_obj_t *close_btn = f_rect(panel, 254, 4, 30, 24, 0xEFF6FF, LV_OPA_COVER, 10, 1, 0x3B82F6);
-    f_label(close_btn, 0, 4, 30, "X", &lv_font_montserrat_12, 0x0F172A, LV_TEXT_ALIGN_CENTER);
-    lv_obj_add_flag(close_btn, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_ext_click_area(close_btn, 14);
-    lv_obj_add_event_cb(close_btn, on_back_btn_cb, LV_EVENT_CLICKED, NULL);
-
-    /* Brightness Card (Drag slider smoothly 10%..100%) */
+    /* Card 1: Brightness (Do sang) — cleanly centered below top header, no title or X button */
     char br_buf[16];
     snprintf(br_buf, sizeof(br_buf), "%d%%", os_brightness_pct);
-    lv_obj_t *br_card = f_rect(panel, 10, 32, 272, 38, 0xF8FAFC, LV_OPA_COVER, 10, 1, 0xCBD5E1);
-    f_label(br_card, 10, 4, 120, os_lang_vi ? "Do sang" : "Brightness", &lv_font_montserrat_12, 0x475569, LV_TEXT_ALIGN_LEFT);
-    w_qs_br_lbl = f_label(br_card, 206, 4, 56, br_buf, &lv_font_montserrat_12, 0x1D4ED8, LV_TEXT_ALIGN_RIGHT);
-    lv_obj_t *br_tr = f_rect(br_card, 10, 22, 252, 8, 0xE2E8F0, LV_OPA_COVER, 4, 0, 0);
-    int bw = (252 * os_brightness_pct) / 100;
-    if (bw < 6) bw = 6;
-    w_qs_br_fill = f_rect(br_tr, 0, 0, bw, 8, 0x1D4ED8, LV_OPA_COVER, 4, 0, 0);
-    w_qs_br_knob = f_rect(br_card, 10 + bw - 7, 19, 14, 14, 0xFFFFFF, LV_OPA_COVER, 7, 2, 0x1D4ED8);
+    lv_obj_t *br_card = f_rect(p, 16, 44, 288, 78, 0xFFFFFF, LV_OPA_COVER, 14, 1, 0xBFDBFE);
+    f_label(br_card, 14, 13, 18, LV_SYMBOL_EYE_OPEN, &lv_font_montserrat_14, 0x1D4ED8, LV_TEXT_ALIGN_LEFT);
+    f_label(br_card, 36, 13, 150, os_lang_vi ? "Do sang" : "Brightness",
+            &lv_font_montserrat_14, 0x0F172A, LV_TEXT_ALIGN_LEFT);
+    w_qs_br_lbl = f_label(br_card, 214, 13, 60, br_buf, &lv_font_montserrat_14, 0x1D4ED8, LV_TEXT_ALIGN_RIGHT);
+    lv_obj_t *br_tr = f_rect(br_card, 14, 48, 260, 10, 0xE2EEFC, LV_OPA_COVER, 5, 0, 0);
+    int bw = (260 * os_brightness_pct) / 100;
+    if (bw < 8) bw = 8;
+    w_qs_br_fill = f_rect(br_tr, 0, 0, bw, 10, 0x1D4ED8, LV_OPA_COVER, 5, 0, 0);
+    w_qs_br_knob = f_rect(br_card, 14 + bw - 9, 44, 18, 18, 0xFFFFFF, LV_OPA_COVER, 9, 2, 0x1D4ED8);
 
-    /* Volume Card (Drag slider smoothly 0%..100%) */
+    /* Card 2: Volume (Am luong) */
     char vol_buf[16];
     snprintf(vol_buf, sizeof(vol_buf), "%d%%", os_volume_pct);
-    lv_obj_t *vol_card = f_rect(panel, 10, 76, 272, 38, 0xF8FAFC, LV_OPA_COVER, 10, 1, 0xCBD5E1);
-    f_label(vol_card, 10, 4, 120, os_lang_vi ? "Am luong" : "Volume", &lv_font_montserrat_12, 0x475569, LV_TEXT_ALIGN_LEFT);
-    w_qs_vol_lbl = f_label(vol_card, 206, 4, 56, vol_buf, &lv_font_montserrat_12, 0x1D4ED8, LV_TEXT_ALIGN_RIGHT);
-    lv_obj_t *vol_tr = f_rect(vol_card, 10, 22, 252, 8, 0xE2E8F0, LV_OPA_COVER, 4, 0, 0);
-    int vw = (252 * os_volume_pct) / 100;
-    if (vw < 4) vw = 4;
-    w_qs_vol_fill = f_rect(vol_tr, 0, 0, vw, 8, 0x1D4ED8, LV_OPA_COVER, 4, 0, 0);
-    w_qs_vol_knob = f_rect(vol_card, 10 + vw - 7, 19, 14, 14, 0xFFFFFF, LV_OPA_COVER, 7, 2, 0x1D4ED8);
-
-    /* Bluetooth & Touch Lock Cards */
-    lv_obj_t *bt_card = f_rect(panel, 10, 120, 132, 44,
-                               os_bt_enabled ? 0xEFF6FF : 0xF8FAFC,
-                               LV_OPA_COVER, 10, 1,
-                               os_bt_enabled ? 0x1D4ED8 : 0xCBD5E1);
-    f_label(bt_card, 10, 6, 112, "Bluetooth", &lv_font_montserrat_12, 0x0F172A, LV_TEXT_ALIGN_LEFT);
-    f_label(bt_card, 10, 24, 112,
-            os_lang_vi ? (os_bt_enabled ? "Da bat" : "Dang tat") : (os_bt_enabled ? "Connected" : "Disabled"),
-            &lv_font_montserrat_12, os_bt_enabled ? 0x1D4ED8 : 0x64748B, LV_TEXT_ALIGN_LEFT);
-    lv_obj_add_flag(bt_card, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(bt_card, on_qshade_action_cb, LV_EVENT_CLICKED, (void *)(intptr_t)2);
-
-    lv_obj_t *tl_card = f_rect(panel, 150, 120, 132, 44,
-                               os_touch_locked ? 0xFEE2E2 : 0xF8FAFC,
-                               LV_OPA_COVER, 10, 1,
-                               os_touch_locked ? 0xDC2626 : 0xCBD5E1);
-    f_label(tl_card, 10, 6, 112, os_lang_vi ? "Khoa cam ung" : "Touch lock", &lv_font_montserrat_12, 0x0F172A, LV_TEXT_ALIGN_LEFT);
-    f_label(tl_card, 10, 24, 112,
-            os_lang_vi ? (os_touch_locked ? "Dang khoa" : "Da mo") : (os_touch_locked ? "Locked" : "Unlocked"),
-            &lv_font_montserrat_12, os_touch_locked ? 0xDC2626 : 0x64748B, LV_TEXT_ALIGN_LEFT);
-    lv_obj_add_flag(tl_card, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(tl_card, on_qshade_action_cb, LV_EVENT_CLICKED, (void *)(intptr_t)3);
-
-    /* All Settings Button */
-    lv_obj_t *all_btn = f_rect(panel, 10, 170, 272, 26, 0x1D4ED8, LV_OPA_COVER, 10, 0, 0);
-    f_label(all_btn, 0, 5, 272, os_lang_vi ? "Tat ca cai dat" : "All settings", &lv_font_montserrat_12, 0xFFFFFF, LV_TEXT_ALIGN_CENTER);
-    lv_obj_add_flag(all_btn, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(all_btn, on_nav_btn_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)FIGMA_PAGE_SETTINGS_MENU);
+    lv_obj_t *vol_card = f_rect(p, 16, 136, 288, 78, 0xFFFFFF, LV_OPA_COVER, 14, 1, 0xBFDBFE);
+    f_label(vol_card, 14, 13, 18, (os_volume_pct == 0) ? LV_SYMBOL_MUTE : LV_SYMBOL_VOLUME_MAX,
+            &lv_font_montserrat_14, 0x1D4ED8, LV_TEXT_ALIGN_LEFT);
+    f_label(vol_card, 36, 13, 150, os_lang_vi ? "Am luong" : "Volume",
+            &lv_font_montserrat_14, 0x0F172A, LV_TEXT_ALIGN_LEFT);
+    w_qs_vol_lbl = f_label(vol_card, 214, 13, 60, vol_buf, &lv_font_montserrat_14, 0x1D4ED8, LV_TEXT_ALIGN_RIGHT);
+    lv_obj_t *vol_tr = f_rect(vol_card, 14, 48, 260, 10, 0xE2EEFC, LV_OPA_COVER, 5, 0, 0);
+    int vw = (260 * os_volume_pct) / 100;
+    if (vw < 6) vw = 6;
+    w_qs_vol_fill = f_rect(vol_tr, 0, 0, vw, 10, 0x1D4ED8, LV_OPA_COVER, 5, 0, 0);
+    w_qs_vol_knob = f_rect(vol_card, 14 + vw - 9, 44, 18, 18, 0xFFFFFF, LV_OPA_COVER, 9, 2, 0x1D4ED8);
 }
 
 /* ============================================================================

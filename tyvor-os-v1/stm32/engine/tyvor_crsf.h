@@ -32,6 +32,7 @@
 
 #define CRSF_COMMAND_SUBCMD_RX          0x10u
 #define CRSF_COMMAND_SUBCMD_RX_BIND     0x01u
+#define CRSF_COMMAND_SUBCMD_MODEL_ID    0x05u
 
 typedef int (*tyvor_crsf_tx_fn)(void *ctx, const uint8_t *bytes, size_t len);
 
@@ -52,6 +53,7 @@ typedef struct {
     int16_t pitch_deg;
     int16_t roll_deg;
     int16_t yaw_deg;
+    int16_t gps_alt_m;
     uint16_t current_deci_a;
     uint32_t capacity_mah;
     uint8_t bat_pct;
@@ -108,6 +110,9 @@ int tyvor_crsf_send_param(tyvor_crsf_t *c, uint8_t param_id, uint8_t value);
 int tyvor_crsf_set_power_mw(tyvor_crsf_t *c, uint16_t target_mw);
 int tyvor_crsf_set_rate_hz(tyvor_crsf_t *c, uint16_t target_hz);
 int tyvor_crsf_set_tlm_ratio(tyvor_crsf_t *c, uint16_t target_denom);
+
+/* Send CRSF 0x32 subcmd 0x10 0x05 Model Select ID (for ExpressLRS Model Match) */
+int tyvor_crsf_send_model_id(tyvor_crsf_t *c, uint8_t model_id);
 
 /* Send CRSF 0x32 + 0x2D Bind command sequence to put ExpressLRS TX module into Binding Mode */
 int tyvor_crsf_send_bind(tyvor_crsf_t *c, uint64_t now_ms);

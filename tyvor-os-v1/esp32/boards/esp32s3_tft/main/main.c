@@ -25,6 +25,7 @@
 #include "tyvor_async_tx.h"
 #include "tyvor_bench_transport.h"
 #include "tyvor_ui_endpoint.h"
+#include "tyvor_ext_wire.h"
 #include "tyvor_diagnostics.h"
 #include "ui.h"
 #include "branding.h"
@@ -60,6 +61,11 @@
  *   - GPIO17     -> UART1_TX (to STM32 PA3)
  *   - GPIO18     -> UART1_RX (from STM32 PA2)
  * ========================================================================== */
+
+#define TYVOR_V2_HARDWARE       1
+#define TYVOR_HMI_UART_TX_GPIO  43
+#define TYVOR_HMI_UART_RX_GPIO  44
+#define ESP_HEARTBEAT_GPIO      17
 
 #define AMOLED_D0_GPIO      11
 #define AMOLED_D1_GPIO      13
@@ -902,8 +908,17 @@ enum {
     FIGMA_PAGE_RESET,
     FIGMA_PAGE_ABOUT,
     FIGMA_PAGE_SLEEP_SAVER,
+    FIGMA_PAGE_CHARGING,
     FIGMA_PAGE_COUNT
 };
+
+static tyvor_ext_hw_t g_esp_hw = {0};
+
+static void on_esp_ext_hw_rx(void *ctx, const uint8_t *pl, uint8_t len, uint64_t now) {
+    (void)ctx;
+    (void)now;
+    (void)tyvor_ext_decode_hw(pl, len, &g_esp_hw);
+}
 
 /* ============================================================================
  * REAL TRANSMITTER OS — MODEL PROFILES (LittleFS Dynamic 1..16 Models in tyvor_storage.c)
@@ -1665,17 +1680,17 @@ static void f_apply_screen_brightness(int pct) {
 }
 
 static void f_qs_apply_slider(int which, int touch_x) {
-    int pct = ((touch_x - 32) * 100) / 256;
+    int pct = ((touch_x - 30) * 100) / 260;
     if (which == 1) {
         if (pct < 10) pct = 10;
         if (pct > 100) pct = 100;
         if (pct != os_brightness_pct) {
             os_brightness_pct = pct;
             f_apply_screen_brightness(pct);
-            int w = (256 * pct) / 100;
-            if (w < 6) w = 6;
+            int w = (260 * pct) / 100;
+            if (w < 8) w = 8;
             if (w_qs_br_fill) lv_obj_set_width(w_qs_br_fill, SX(w));
-            if (w_qs_br_knob) lv_obj_set_x(w_qs_br_knob, SX(10 + w - 7));
+            if (w_qs_br_knob) lv_obj_set_x(w_qs_br_knob, SX(14 + w - 9));
             if (w_qs_br_lbl) {
                 char buf[12];
                 snprintf(buf, sizeof(buf), "%d%%", pct);
@@ -1687,10 +1702,10 @@ static void f_qs_apply_slider(int which, int touch_x) {
         if (pct > 100) pct = 100;
         if (pct != os_volume_pct) {
             os_volume_pct = pct;
-            int w = (256 * pct) / 100;
-            if (w < 4) w = 4;
+            int w = (260 * pct) / 100;
+            if (w < 6) w = 6;
             if (w_qs_vol_fill) lv_obj_set_width(w_qs_vol_fill, SX(w));
-            if (w_qs_vol_knob) lv_obj_set_x(w_qs_vol_knob, SX(10 + w - 7));
+            if (w_qs_vol_knob) lv_obj_set_x(w_qs_vol_knob, SX(14 + w - 9));
             if (w_qs_vol_lbl) {
                 char buf[12];
                 snprintf(buf, sizeof(buf), "%d%%", pct);
@@ -1705,6 +1720,8 @@ static void f_qs_apply_slider(int which, int touch_x) {
  * -------------------------------------------------------------------------- */
 static int touch_release_misses = 0;
 static uint64_t touch_post_swipe_ignore_until_ms = 0;
+static int touch_max_move = 0;
+static int touch_started_in_motion = 0;
 
 static void lvgl_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
     (void)indev;
@@ -1731,6 +1748,9 @@ static void lvgl_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
             touch_down = 1;
             touch_is_swiping = 0;
             touch_drag_frames = 0;
+            touch_max_move = 0;
+            touch_started_in_motion = (g_snap_anim.active || g_trans.state != TYVOR_TRANS_IDLE ||
+                                       now < touch_suppress_click_until_ms) ? 1 : 0;
             qs_slider_drag = 0;
             touch_start_x = x;
             touch_start_y = y;
@@ -1745,10 +1765,10 @@ static void lvgl_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
             g_gesture.locked_axis = TYVOR_AXIS_NONE;
             g_gesture.active_dir  = TYVOR_SWIPE_NONE;
             if (figma_page == FIGMA_PAGE_QUICK_SETTINGS && !os_touch_locked && x >= 16 && x <= 304) {
-                if (y >= 54 && y <= 98) {
+                if (y >= 40 && y <= 126) {
                     qs_slider_drag = 1;
                     f_qs_apply_slider(1, x);
-                } else if (y >= 99 && y <= 144) {
+                } else if (y >= 132 && y <= 218) {
                     qs_slider_drag = 2;
                     f_qs_apply_slider(2, x);
                 }
@@ -1781,6 +1801,12 @@ static void lvgl_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
             int dy = touch_last_y - touch_start_y;
             int adx = abs(dx);
             int ady = abs(dy);
+            int cur_move = (adx > ady) ? adx : ady;
+            if (cur_move > touch_max_move) touch_max_move = cur_move;
+            if (touch_max_move > 10) {
+                /* Any drag > 10px cancels accidental taps on cards/buttons */
+                touch_suppress_click_until_ms = now + 260;
+            }
 
             /* Only start swipe recognition if no transition animation is active and cooldown elapsed */
             int can_swipe = (g_trans.state == TYVOR_TRANS_IDLE || g_trans.state == TYVOR_TRANS_DRAGGING) &&
@@ -1827,7 +1853,10 @@ static void lvgl_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
             }
         }
 
-        if (touch_is_swiping) {
+        int is_ver_scroll = ((figma_page == FIGMA_PAGE_TELEMETRY ||
+                              figma_page == FIGMA_PAGE_SETTINGS_MENU) &&
+                             g_gesture.locked_axis == TYVOR_AXIS_VERT);
+        if (touch_is_swiping || (touch_max_move > 10 && !is_ver_scroll) || touch_started_in_motion) {
             /* Move LVGL pointer off-screen before RELEASED so LVGL cancels any pressed widget */
             data->point.x = -10;
             data->point.y = -10;
@@ -1846,19 +1875,20 @@ static void lvgl_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
             touch_release_misses = 0;
             touch_down = 0;
             last_user_activity_ms = now;
-            ESP_LOGI("TOUCH", "UP page=%u start=(%d,%d) best=(%d,%d) last=(%d,%d) z=%d swipe=%d",
+            ESP_LOGI("TOUCH", "UP page=%u start=(%d,%d) best=(%d,%d) last=(%d,%d) z=%d swipe=%d maxm=%d",
                      figma_page, touch_start_x, touch_start_y, touch_best_x, touch_best_y,
-                     touch_last_x, touch_last_y, touch_best_z, touch_is_swiping);
+                     touch_last_x, touch_last_y, touch_best_z, touch_is_swiping, touch_max_move);
             if (qs_slider_drag != 0) {
                 qs_slider_drag = 0;
                 touch_suppress_click_until_ms = now + 260;
                 os_config_save();
             } else if (touch_is_swiping) {
-                touch_suppress_click_until_ms = now + 180;
-                touch_post_swipe_ignore_until_ms = now + 35;
+                touch_suppress_click_until_ms = now + 240;
+                touch_post_swipe_ignore_until_ms = now + 40;
                 tyvor_trans_release();
-            } else if (abs(touch_last_x - touch_start_x) <= 20 &&
-                       abs(touch_last_y - touch_start_y) <= 20) {
+            } else if (!touch_started_in_motion &&
+                       touch_max_move <= 10 &&
+                       now >= touch_suppress_click_until_ms) {
                 /* Highest-priority global QWERTY Keyboard, USB Mode modal & SIM pill */
                 if (tyvor_keyboard_is_open()) {
                     touch_suppress_click_until_ms = now + 200;
@@ -1885,7 +1915,7 @@ static void lvgl_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
                     ESP_LOGI("MODEL_TOUCH", "tap best=(%d,%d) z=%d modal=%d",
                              tx, ty, touch_best_z, os_model_modal_open);
                     if (os_model_modal_open) {
-                        if (ty >= 150 && ty <= 239) {
+                        if (ty >= 176 && ty <= 239) {
                             if (tx >= 20 && tx < 156) {
                                 touch_suppress_click_until_ms = now + 260;
                                 f_close_model_confirm_modal();
@@ -1893,10 +1923,10 @@ static void lvgl_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
                                 touch_suppress_click_until_ms = now + 260;
                                 f_confirm_switch_model();
                             }
-                        } else if (ty >= 118 && ty < 150) {
+                        } else if (ty >= 146 && ty < 176) {
                             for (int i = 0; i < 4; ++i) {
-                                int px0 = 50 + i * 56;
-                                if (tx >= px0 - 2 && tx <= px0 + 54) {
+                                int px0 = 48 + i * 58;
+                                if (tx >= px0 - 3 && tx <= px0 + 55) {
                                     touch_suppress_click_until_ms = now + 260;
                                     f_sync_model_confirm_modal(i);
                                     break;
@@ -1992,11 +2022,15 @@ static void lvgl_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
                     static const unsigned tab_p[3] = {
                         FIGMA_PAGE_QUICKSET_MENU, FIGMA_PAGE_SETTINGS_MENU, FIGMA_PAGE_ABOUT
                     };
-                    int t_idx = (touch_best_x - 12) / 101;
-                    if (t_idx >= 0 && t_idx < 3 && tab_p[t_idx] != figma_page) {
+                    int cur = (figma_page == FIGMA_PAGE_QUICKSET_MENU) ? 0
+                              : ((figma_page == FIGMA_PAGE_SETTINGS_MENU) ? 1 : 2);
+                    int target_idx = cur;
+                    if (touch_best_x < 108 && cur > 0) target_idx = cur - 1;
+                    else if (touch_best_x > 212 && cur < 2) target_idx = cur + 1;
+                    if (target_idx != cur) {
                         touch_suppress_click_until_ms = now + 260;
-                        active_non_sleep_page = tab_p[t_idx];
-                        f_open_page(tab_p[t_idx]);
+                        active_non_sleep_page = tab_p[target_idx];
+                        f_open_page(tab_p[target_idx]);
                     }
                 } else if (figma_page != FIGMA_PAGE_HOME && figma_page != FIGMA_PAGE_SLEEP_SAVER) {
                     int tx = touch_best_x;
@@ -2045,15 +2079,19 @@ static void lvgl_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
                     } else if ((figma_page == FIGMA_PAGE_QUICKSET_MENU ||
                                 figma_page == FIGMA_PAGE_SETTINGS_MENU ||
                                 figma_page == FIGMA_PAGE_ABOUT) &&
-                               ty <= 32 && tx >= 52 && tx <= 252) {
+                               ty <= 32 && tx >= 10 && tx <= 310) {
                         static const unsigned tab_p[3] = {
                             FIGMA_PAGE_QUICKSET_MENU, FIGMA_PAGE_SETTINGS_MENU, FIGMA_PAGE_ABOUT
                         };
-                        int t_idx = (tx - 48) / 68;
-                        if (t_idx >= 0 && t_idx < 3 && tab_p[t_idx] != figma_page) {
+                        int cur = (figma_page == FIGMA_PAGE_QUICKSET_MENU) ? 0
+                                  : ((figma_page == FIGMA_PAGE_SETTINGS_MENU) ? 1 : 2);
+                        int target_idx = cur;
+                        if (tx < 108 && cur > 0) target_idx = cur - 1;
+                        else if (tx > 212 && cur < 2) target_idx = cur + 1;
+                        if (target_idx != cur) {
                             touch_suppress_click_until_ms = now + 260;
-                            active_non_sleep_page = tab_p[t_idx];
-                            f_open_page(tab_p[t_idx]);
+                            active_non_sleep_page = tab_p[target_idx];
+                            f_open_page(tab_p[target_idx]);
                         }
                     } else if (figma_page == FIGMA_PAGE_QUICKSET_MENU && ty >= 34 && ty <= 228) {
                         int col = (tx >= 160) ? 1 : 0;
@@ -2185,10 +2223,16 @@ static bool init_uart(void) {
         .source_clk = UART_SCLK_DEFAULT,
     };
     ESP_ERROR_CHECK(uart_param_config(BRIDGE_UART, &conf));
+#if TYVOR_V2_HARDWARE
+    ESP_ERROR_CHECK(uart_set_pin(BRIDGE_UART, TYVOR_HMI_UART_TX_GPIO, TYVOR_HMI_UART_RX_GPIO, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+    ESP_ERROR_CHECK(uart_driver_install(BRIDGE_UART, 2048, 2048, 16, &uart_events, 0));
+    gpio_set_pull_mode(TYVOR_HMI_UART_RX_GPIO, GPIO_PULLUP_ONLY);
+#else
     ESP_ERROR_CHECK(uart_set_pin(BRIDGE_UART, 17, 18, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
     ESP_ERROR_CHECK(uart_driver_install(BRIDGE_UART, 2048, 2048, 16, &uart_events, 0));
     gpio_set_pull_mode(18, GPIO_PULLUP_ONLY);
     gpio_set_pull_mode(17, GPIO_PULLUP_ONLY);
+#endif
     return true;
 }
 
@@ -2285,132 +2329,427 @@ static const lv_image_dsc_t tyvor_boot_logo_dsc = {
     .data = (const uint8_t *)&splash_live_img,
 };
 
-static void set_boot_eye_blink_stage(int st) {
+static uint16_t eye_sock_idx[1536];
+static size_t   eye_sock_cnt = 0;
+
+/* Prepare clean symmetrical owl base logo:
+ * 1) Mirror the clean RIGHT eye (x=126..164, y=35..63) onto LEFT eye (mx=219-x),
+ *    completely erasing the baked static white circle ("trong trang") inside the left eye!
+ * 2) Collect all full-socket eye pixels into eye_sock_idx[] for 100% full-eye blinking & moods. */
+static void init_clean_owl_base(void) {
     memcpy(splash_live_buf, tyvor_boot_logo_base, sizeof(splash_live_buf));
-    /* Clear faint unreadable bottom text rows (y >= 135) so crisp LVGL "by SAOLATEK" renders cleanly */
     for (int y = 135; y < TYVOR_BOOT_LOGO_H; ++y) {
         for (int x = 0; x < TYVOR_BOOT_LOGO_W; ++x) {
             splash_live_buf[y * TYVOR_BOOT_LOGO_W + x] = 0x0083u;
         }
     }
-
-    if (st == 1) {
-        /* Top 45% of full eye socket closes cleanly */
-        for (size_t i = 0; i < TYVOR_BLINK_ST3_COUNT; ++i) {
-            uint16_t idx = tyvor_eye_blink_stage_3[i].idx;
-            int y = (int)(idx / TYVOR_BOOT_LOGO_W);
-            if (y <= 46) splash_live_buf[idx] = 0x0083u;
+    /* Mirror clean right eye onto left eye to erase the static white blob */
+    for (int y = 35; y <= 63; ++y) {
+        for (int x = 126; x <= 164; ++x) {
+            int mx = 219 - x;
+            splash_live_buf[y * TYVOR_BOOT_LOGO_W + mx] = splash_live_buf[y * TYVOR_BOOT_LOGO_W + x];
         }
-    } else if (st == 2) {
-        /* Top 78% of full eye socket closes cleanly */
-        for (size_t i = 0; i < TYVOR_BLINK_ST3_COUNT; ++i) {
-            uint16_t idx = tyvor_eye_blink_stage_3[i].idx;
-            int y = (int)(idx / TYVOR_BOOT_LOGO_W);
-            if (y <= 52) splash_live_buf[idx] = 0x0083u;
-        }
-    } else if (st == 3) {
-        /* 100% of the entire black eye socket closes completely */
-        for (size_t i = 0; i < TYVOR_BLINK_ST3_COUNT; ++i) {
-            splash_live_buf[tyvor_eye_blink_stage_3[i].idx] = 0x0083u;
-        }
-    } else if (st == 4) {
-        /* ANGRY: Fierce 3-tone fiery iris (crimson rim, blazing orange, glowing yellow-white core) + sharp V-cut */
-        for (size_t i = 0; i < TYVOR_BLINK_ST3_COUNT; ++i) {
-            uint16_t idx = tyvor_eye_blink_stage_3[i].idx;
-            int x = (int)(idx % TYVOR_BOOT_LOGO_W);
-            int y = (int)(idx / TYVOR_BOOT_LOGO_W);
-            int dx_in = (x < 110) ? (x - 62) : (157 - x);
-            int y_cut = 41 + (dx_in * 2) / 5;
-            if (y < y_cut || y > 55) {
-                splash_live_buf[idx] = 0x0083u;
-            } else {
-                int cx = (x < 110) ? 74 : 145;
-                int dist2 = (x - cx) * (x - cx) + (y - 49) * (y - 49);
-                if (dist2 <= 6) splash_live_buf[idx] = 0xFFE0u;       /* Glowing yellow core */
-                else if (dist2 <= 20) splash_live_buf[idx] = 0xFA20u; /* Blazing orange-red */
-                else splash_live_buf[idx] = 0xC800u;                  /* Deep crimson rim */
-            }
-        }
-    } else if (st == 5) {
-        /* HAPPY (^ ^): Thick 2-tone glowing cyan-white upward arches + soft coral blush at lower outer corner */
-        for (size_t i = 0; i < TYVOR_BLINK_ST3_COUNT; ++i) {
-            uint16_t idx = tyvor_eye_blink_stage_3[i].idx;
-            int x = (int)(idx % TYVOR_BOOT_LOGO_W);
-            int y = (int)(idx / TYVOR_BOOT_LOGO_W);
+    }
+    /* Clean stray 1px cyan noise outside the two eye sockets & build FULL circular eye_sock_idx[] */
+    eye_sock_cnt = 0;
+    for (int y = 35; y <= 63; ++y) {
+        for (int x = 55; x <= 164; ++x) {
+            uint16_t idx = (uint16_t)(y * TYVOR_BOOT_LOGO_W + x);
+            uint16_t px = splash_live_buf[idx];
+            int r = (px >> 11) & 0x1F;
+            int g = (px >> 5) & 0x3F;
+            int b = px & 0x1F;
+            int is_white_ring = (r > 12 && g > 24 && b > 12);
+            int is_cyan = (b > 12 && g > 18 && r < 12);
             int cx = (x < 110) ? 74 : 145;
             int dx = x - cx;
-            int dx_out = (x < 110) ? (x - 62) : (157 - x);
-            int y_arc = 43 + (dx * dx) / 14;
-            if (y >= y_arc && y <= y_arc + 3) {
-                splash_live_buf[idx] = (y == y_arc + 1 || y == y_arc + 2) ? 0x87FFu : 0x07FFu;
-            } else if (y >= 54 && dx_out <= 6) {
-                splash_live_buf[idx] = 0xFB56u; /* Subtle warm blush glint */
-            } else {
-                splash_live_buf[idx] = 0x0083u;
-            }
-        }
-    } else if (st == 6) {
-        /* SAD: Glistening watery sky-blue eyes with dual specular catchlights + pooled cyan tear rim */
-        for (size_t i = 0; i < TYVOR_BLINK_ST3_COUNT; ++i) {
-            uint16_t idx = tyvor_eye_blink_stage_3[i].idx;
-            int x = (int)(idx % TYVOR_BOOT_LOGO_W);
-            int y = (int)(idx / TYVOR_BOOT_LOGO_W);
-            int dx_in = (x < 110) ? (x - 62) : (157 - x);
-            int y_cut = 48 - (dx_in / 3);
-            if (y < y_cut) {
-                splash_live_buf[idx] = 0x0083u;
-            } else {
-                int cx = (x < 110) ? 74 : 145;
-                if ((x == cx - 3 || x == cx - 2) && (y == 48 || y == 49)) {
-                    splash_live_buf[idx] = 0xFFFFu; /* Main watery catchlight */
-                } else if (x == cx + 3 && y == 52) {
-                    splash_live_buf[idx] = 0xBFFFu; /* Secondary tiny glint */
-                } else if (y >= 54) {
-                    splash_live_buf[idx] = 0x07FFu; /* Pooled tear shimmer */
-                } else if (y >= 51) {
-                    splash_live_buf[idx] = 0x5EBFu; /* Bright lower iris */
-                } else {
-                    splash_live_buf[idx] = 0x249Du; /* Deep sad blue */
+            int dy = y - 49;
+            int d2 = dx * dx + dy * dy;
+            if (!is_white_ring && d2 <= 13 * 13 && y >= 38 && y <= 59) {
+                if (eye_sock_cnt < sizeof(eye_sock_idx) / sizeof(eye_sock_idx[0])) {
+                    eye_sock_idx[eye_sock_cnt++] = idx;
                 }
-            }
-        }
-    } else if (st == 7) {
-        /* WINK: Left eye open, right eye cheerful happy arch */
-        for (size_t i = 0; i < TYVOR_BLINK_ST3_COUNT; ++i) {
-            uint16_t idx = tyvor_eye_blink_stage_3[i].idx;
-            int x = (int)(idx % TYVOR_BOOT_LOGO_W);
-            if (x >= 110) {
-                int y = (int)(idx / TYVOR_BOOT_LOGO_W);
-                int dx = x - 145;
-                int y_arc = 45 + (dx * dx) / 16;
-                splash_live_buf[idx] = (y >= y_arc && y <= y_arc + 2) ? 0x07FFu : 0x0083u;
-            }
-        }
-    } else if (st == 8) {
-        /* SLEEP (◡ ◡): Strictly inside eye sockets — calm downward-curved closed eyes */
-        for (size_t i = 0; i < TYVOR_BLINK_ST3_COUNT; ++i) {
-            uint16_t idx = tyvor_eye_blink_stage_3[i].idx;
-            int x = (int)(idx % TYVOR_BOOT_LOGO_W);
-            int y = (int)(idx / TYVOR_BOOT_LOGO_W);
-            int cx = (x < 110) ? 74 : 145;
-            int dx = x - cx;
-            int y_arc = 52 - (dx * dx) / 18;
-            if (y >= y_arc && y <= y_arc + 2) {
-                splash_live_buf[idx] = (y == y_arc + 1) ? 0x5EBFu : 0x2B5Cu;
-            } else {
-                splash_live_buf[idx] = 0x0083u;
+            } else if (is_cyan) {
+                splash_live_buf[idx] = 0x0083u; /* Remove stray cyan dot outside socket */
             }
         }
     }
-
-    /* Key out 0x0083 background pixels to alpha=0 so zero rectangular box shows behind logo */
+    /* Key out dark navy background pixels to alpha=0 so zero rectangular box shows */
     for (size_t i = 0; i < (size_t)(TYVOR_BOOT_LOGO_W * TYVOR_BOOT_LOGO_H); ++i) {
-        splash_live_img.alpha[i] = (splash_live_buf[i] == 0x0083u) ? 0u : 255u;
+        uint16_t px = splash_live_buf[i];
+        uint8_t r = (uint8_t)((px >> 11) & 0x1Fu);
+        uint8_t g = (uint8_t)((px >> 5) & 0x3Fu);
+        uint8_t b = (uint8_t)(px & 0x1Fu);
+        splash_live_img.alpha[i] = (px == 0x0083u || (r <= 2u && g <= 6u && b <= 5u)) ? 0u : 255u;
+    }
+}
+
+static void set_boot_eye_blink_stage(int st) {
+    init_clean_owl_base();
+    if (st == 0) return;
+
+    if (st == 1) {
+        for (size_t i = 0; i < eye_sock_cnt; ++i) {
+            uint16_t idx = eye_sock_idx[i];
+            int y = (int)(idx / TYVOR_BOOT_LOGO_W);
+            if (y <= 46) { splash_live_buf[idx] = 0x0083u; splash_live_img.alpha[idx] = 0u; }
+        }
+    } else if (st == 2) {
+        for (size_t i = 0; i < eye_sock_cnt; ++i) {
+            uint16_t idx = eye_sock_idx[i];
+            int y = (int)(idx / TYVOR_BOOT_LOGO_W);
+            if (y <= 52) { splash_live_buf[idx] = 0x0083u; splash_live_img.alpha[idx] = 0u; }
+        }
+    } else if (st == 3) {
+        for (size_t i = 0; i < eye_sock_cnt; ++i) {
+            uint16_t idx = eye_sock_idx[i];
+            splash_live_buf[idx] = 0x0083u;
+            splash_live_img.alpha[idx] = 0u;
+        }
+    }
+}
+
+static inline uint16_t rgb565_lerp_0083(uint16_t fg, int alpha_0_255) {
+    if (alpha_0_255 <= 0) return 0x0083u;
+    if (alpha_0_255 >= 255) return fg;
+    int r1 = (fg >> 11) & 0x1F;
+    int g1 = (fg >> 5) & 0x3F;
+    int b1 = fg & 0x1F;
+    int inv = 255 - alpha_0_255;
+    int r = (r1 * alpha_0_255) >> 8;
+    int g = (g1 * alpha_0_255 + 4 * inv) >> 8;
+    int b = (b1 * alpha_0_255 + 3 * inv) >> 8;
+    return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+static inline uint16_t rgb565_from_rgb8(int r, int g, int b) {
+    if (r < 0) r = 0; else if (r > 255) r = 255;
+    if (g < 0) g = 0; else if (g > 255) g = 255;
+    if (b < 0) b = 0; else if (b > 255) b = 255;
+    return (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+}
+
+static inline int fast_isqrt(int n) {
+    if (n <= 0) return 0;
+    int x = n;
+    int y = (x + 1) >> 1;
+    while (y < x) { x = y; y = (x + n / x) >> 1; }
+    return x;
+}
+
+/* Helper: invalidate ONLY the eye band on a scaled logo_img (accounts for LVGL image scale!) */
+static void invalidate_owl_eye_strip(lv_obj_t *img_obj) {
+    if (!img_obj) return;
+    lv_area_t a;
+    lv_obj_get_coords(img_obj, &a);
+    int w = (int)(a.x2 - a.x1 + 1);
+    int h = (int)(a.y2 - a.y1 + 1);
+    int cx = (int)a.x1 + w / 2;
+    int cy = (int)a.y1 + h / 2;
+    int sc = (int)lv_image_get_scale(img_obj);
+    if (sc <= 0) sc = 256;
+
+    int dx_half = (58 * sc) / 256 + 8;
+    int dy_top  = (46 * sc) / 256 + 8;
+    int dy_bot  = (10 * sc) / 256 - 8;
+
+    lv_area_t eye_a;
+    eye_a.x1 = cx - dx_half;
+    eye_a.x2 = cx + dx_half;
+    eye_a.y1 = cy - dy_top;
+    eye_a.y2 = cy - dy_bot;
+    if (eye_a.x1 < 0) eye_a.x1 = 0;
+    if (eye_a.y1 < 0) eye_a.y1 = 0;
+    if (eye_a.x2 >= UI_W) eye_a.x2 = UI_W - 1;
+    if (eye_a.y2 >= UI_H) eye_a.y2 = UI_H - 1;
+    lv_obj_invalidate_area(img_obj, &eye_a);
+}
+
+/* Lifelike 60.0 FPS AMOLED organic eye renderer (1/16th-pixel sub-pixel precision!) */
+static void render_boot_eyes_smooth(int close_pct, int gaze_x16, int gaze_y16, int glow_pct) {
+    if (close_pct < 0) close_pct = 0;
+    if (close_pct > 100) close_pct = 100;
+    if (glow_pct < 20) glow_pct = 20;
+    if (glow_pct > 115) glow_pct = 115;
+
+    int pupil_r16 = 48 + (close_pct * 16) / 100;
+    int lid_couple = gaze_y16 / 3;
+    int top_base_16 = 37 * 16 + lid_couple + (close_pct * 20 * 16) / 100;
+    int bot_base_16 = 61 * 16 + lid_couple - (close_pct * 4 * 16) / 100;
+
+    for (size_t i = 0; i < eye_sock_cnt; ++i) {
+        uint16_t idx = eye_sock_idx[i];
+        int x = (int)(idx % TYVOR_BOOT_LOGO_W);
+        int y = (int)(idx / TYVOR_BOOT_LOGO_W);
+        int cx = (x < 110) ? 74 : 145;
+        int dx_sock = x - cx;
+
+        int y_top_16 = top_base_16 + (dx_sock * dx_sock) / 4;
+        int y_bot_16 = bot_base_16 - (dx_sock * dx_sock) / 5;
+        int y_16 = y * 16;
+
+        int cov = 255;
+        if (close_pct >= 99 || y_top_16 >= y_bot_16) {
+            cov = 0;
+        } else {
+            if (y_16 < y_top_16) cov = 0;
+            else if (y_16 < y_top_16 + 28) cov = ((y_16 - y_top_16) * 255) / 28;
+            if (y_16 > y_bot_16) cov = 0;
+            else if (y_16 > y_bot_16 - 24) {
+                int c2 = ((y_bot_16 - y_16) * 255) / 24;
+                if (c2 < cov) cov = c2;
+            }
+        }
+
+        if (cov <= 0) {
+            splash_live_buf[idx] = 0x0083u;
+            splash_live_img.alpha[idx] = 0u;
+            continue;
+        }
+
+        int ix16 = (x - cx) * 16 - gaze_x16;
+        int iy16 = (y - 49) * 16 - gaze_y16;
+        int r16  = fast_isqrt(ix16 * ix16 + iy16 * iy16);
+        int pr16 = fast_isqrt((ix16 * ix16 * 5) / 4 + iy16 * iy16);
+
+        int rr, gg, bb;
+        if (pr16 < pupil_r16) {
+            int edge = pupil_r16 - pr16;
+            if (edge < 14) {
+                int t = (edge * 255) / 14;
+                rr = (175 * (255 - t)) >> 8;
+                gg = (245 * (255 - t)) >> 8;
+                bb = (255 * (255 - t)) >> 8;
+            } else {
+                rr = 3; gg = 10; bb = 22;
+            }
+        } else {
+            int dr = r16 - pupil_r16;
+            int t = (dr * 255) / 138;
+            if (t < 0) t = 0;
+            if (t > 255) t = 255;
+
+            int collarette = (dr < 32) ? ((32 - dr) * 2) : 0;
+            int ang_hash = (((ix16 >> 2) * 11 + (iy16 >> 2) * 7) ^ ((ix16 >> 2) * 5 - (iy16 >> 2) * 13)) & 15;
+            int f_boost = ((ang_hash - 7) * (255 - t)) / 105;
+            int caustic = (iy16 > 20 && r16 > pupil_r16 + 14 && r16 < 170) ? ((iy16 * 16) >> 4) : 0;
+
+            rr = 148 - (t * 140) / 255 + f_boost + collarette + caustic / 2;
+            gg = 246 - (t * 162) / 255 + f_boost + collarette + caustic;
+            bb = 255 - (t * 85)  / 255 + f_boost / 2 + caustic / 2;
+
+            if (r16 > 158) {
+                int rim = (r16 - 158) * 5;
+                if (rim > 175) rim = 175;
+                rr = (rr * (255 - rim)) >> 8;
+                gg = (gg * (255 - rim)) >> 8;
+                bb = (bb * (255 - rim)) >> 8;
+            }
+        }
+
+        int under_lid = y_16 - y_top_16;
+        if (under_lid >= 0 && under_lid < 64) {
+            int sh = 108 + (under_lid * 147) / 64;
+            rr = (rr * sh) >> 8;
+            gg = (gg * sh) >> 8;
+            bb = (bb * sh) >> 8;
+        }
+
+        rr = (rr * glow_pct) / 100;
+        gg = (gg * glow_pct) / 100;
+        bb = (bb * glow_pct) / 100;
+
+        int hl1_d2 = (ix16 + 48) * (ix16 + 48) + (iy16 + 46) * (iy16 + 46);
+        int hl2_d2 = (ix16 - 46) * (ix16 - 46) + (iy16 - 42) * (iy16 - 42);
+        if (hl1_d2 < 34 * 34) {
+            int hl = 255 - (hl1_d2 * 255) / (34 * 34);
+            rr = rr + (((255 - rr) * hl) >> 8);
+            gg = gg + (((255 - gg) * hl) >> 8);
+            bb = bb + (((255 - bb) * hl) >> 8);
+        } else if (hl2_d2 < 22 * 22) {
+            int hl = 200 - (hl2_d2 * 200) / (22 * 22);
+            rr = rr + (((215 - rr) * hl) >> 8);
+            gg = gg + (((250 - gg) * hl) >> 8);
+            bb = 255;
+        }
+
+        uint16_t col = rgb565_from_rgb8(rr, gg, bb);
+        uint16_t final_px = (cov >= 250) ? col : rgb565_lerp_0083(col, cov);
+        splash_live_buf[idx] = final_px;
+        splash_live_img.alpha[idx] = (final_px == 0x0083u) ? 0u : 255u;
+    }
+}
+
+/* Unified 60.0 FPS sub-pixel anti-aliased renderer for ALL Sleep Saver moods */
+static void render_sleep_mood_smooth(int mood, uint32_t dt_ms, uint64_t now_ms) {
+    int w_fast = (int)((now_ms / 14ULL) % 100ULL);
+    int tri_fast = (w_fast < 50) ? (w_fast * 2) : ((100 - w_fast) * 2);
+    int w_slow = (int)((now_ms / 28ULL) % 100ULL);
+    int tri_slow = (w_slow < 50) ? (w_slow * 2) : ((100 - w_slow) * 2);
+
+    if (mood == 8 && dt_ms < 650u) {
+        int cp;
+        if (dt_ms < 260u) cp = (int)((dt_ms * 70u) / 260u);
+        else if (dt_ms < 390u) cp = 70 - (int)(((dt_ms - 260u) * 20u) / 130u);
+        else cp = 50 + (int)(((dt_ms - 390u) * 50u) / 260u);
+        render_boot_eyes_smooth(cp, 0, (cp * 16) / 100, 95 - cp / 2);
+        return;
+    }
+
+    if (mood == 7) {
+        int glow = 94 + (tri_fast * 10) / 100;
+        render_boot_eyes_smooth(0, 18, -4, glow);
+    }
+
+    for (size_t i = 0; i < eye_sock_cnt; ++i) {
+        uint16_t idx = eye_sock_idx[i];
+        int x = (int)(idx % TYVOR_BOOT_LOGO_W);
+        int y = (int)(idx / TYVOR_BOOT_LOGO_W);
+        int is_right = (x >= 110) ? 1 : 0;
+        int cx = is_right ? 145 : 74;
+        int dx = x - cx;
+        int y16 = y * 16;
+
+        if (mood == 7 && !is_right) {
+            continue;
+        }
+
+        if (mood == 5 || (mood == 7 && is_right)) {
+            int bob16 = (mood == 5) ? ((tri_fast * 22) / 100 - 11) : 0;
+            int y_arc16 = 44 * 16 + bob16 + (dx * dx * 16) / 24;
+            int dist16 = y16 - y_arc16;
+            if (dist16 < 0) dist16 = -dist16;
+
+            uint16_t final_px = 0x0083u;
+            if (dist16 < 46) {
+                int cov = (dist16 <= 24) ? 255 : ((46 - dist16) * 255) / 22;
+                int core = (dist16 <= 16) ? 255 : ((34 - dist16) * 255) / 18;
+                if (core < 0) core = 0;
+                int rr = (145 * core) / 255;
+                int gg = 228 + (27 * core) / 255;
+                int bb = 255;
+                final_px = rgb565_lerp_0083(rgb565_from_rgb8(rr, gg, bb), cov);
+            } else if (mood == 5) {
+                int bx = is_right ? 153 : 66;
+                int bd2 = (x - bx) * (x - bx) + (y - 56) * (y - 56);
+                if (bd2 < 32) {
+                    int bopa = ((32 - bd2) * (135 + tri_fast)) / 32;
+                    if (bopa > 220) bopa = 220;
+                    final_px = rgb565_lerp_0083(rgb565_from_rgb8(255, 118, 140), bopa);
+                }
+            }
+            splash_live_buf[idx] = final_px;
+            splash_live_img.alpha[idx] = (final_px == 0x0083u) ? 0u : 255u;
+        } else if (mood == 8) {
+            int breath16 = (tri_slow * 16) / 100 - 8;
+            int y_arc16 = 54 * 16 + breath16 - (dx * dx * 16) / 26;
+            int dist16 = y16 - y_arc16;
+            if (dist16 < 0) dist16 = -dist16;
+            uint16_t final_px = 0x0083u;
+            if (dist16 < 42) {
+                int cov = (dist16 <= 18) ? 255 : ((42 - dist16) * 255) / 24;
+                int glow = 165 + (tri_slow * 80) / 100;
+                int rr = (82 * glow) / 255;
+                int gg = (205 * glow) / 255;
+                int bb = (255 * glow) / 255;
+                final_px = rgb565_lerp_0083(rgb565_from_rgb8(rr, gg, bb), cov);
+            }
+            splash_live_buf[idx] = final_px;
+            splash_live_img.alpha[idx] = (final_px == 0x0083u) ? 0u : 255u;
+        } else if (mood == 4) {
+            int dx_in = is_right ? (157 - x) : (x - 62);
+            int y_cut16 = 40 * 16 + (dx_in * 16 * 2) / 5;
+            int cov = 255;
+            if (y16 < y_cut16 || y > 58) cov = 0;
+            else if (y16 < y_cut16 + 26) cov = ((y16 - y_cut16) * 255) / 26;
+            if (cov <= 0) {
+                splash_live_buf[idx] = 0x0083u;
+                splash_live_img.alpha[idx] = 0u;
+                continue;
+            }
+            int ix16 = dx * 16;
+            int iy16 = (y - 49) * 16;
+            int r16  = fast_isqrt(ix16 * ix16 + iy16 * iy16);
+            int pr16 = fast_isqrt((ix16 * ix16 * 2) + iy16 * iy16);
+            int pulse = 90 + (tri_fast * 24) / 100;
+            int rr, gg, bb;
+            if (pr16 < 34) {
+                rr = 28; gg = 4; bb = 2;
+            } else {
+                int t = ((r16 - 34) * 255) / 136;
+                if (t < 0) t = 0;
+                if (t > 255) t = 255;
+                int fib = (((ix16 >> 2) * 11 + (iy16 >> 2) * 7) ^ ((ix16 >> 2) * 5 - (iy16 >> 2) * 13)) & 15;
+                int fb = ((fib - 7) * (255 - t)) / 95;
+                rr = 255 - (t * 60) / 255 + fb;
+                gg = 235 - (t * 215) / 255 + fb;
+                bb = 95  - (t * 95) / 255;
+            }
+            int ul = y16 - y_cut16;
+            if (ul >= 0 && ul < 48) {
+                int sh = 120 + (ul * 135) / 48;
+                rr = (rr * sh) >> 8; gg = (gg * sh) >> 8; bb = (bb * sh) >> 8;
+            }
+            rr = (rr * pulse) / 100; gg = (gg * pulse) / 100; bb = (bb * pulse) / 100;
+            uint16_t final_px = rgb565_lerp_0083(rgb565_from_rgb8(rr, gg, bb), cov);
+            splash_live_buf[idx] = final_px;
+            splash_live_img.alpha[idx] = (final_px == 0x0083u) ? 0u : 255u;
+        } else if (mood == 6) {
+            int dx_in = is_right ? (157 - x) : (x - 62);
+            int y_cut16 = 47 * 16 - (dx_in * 16) / 3;
+            int cov = 255;
+            if (y16 < y_cut16) cov = 0;
+            else if (y16 < y_cut16 + 26) cov = ((y16 - y_cut16) * 255) / 26;
+            if (cov <= 0) {
+                splash_live_buf[idx] = 0x0083u;
+                splash_live_img.alpha[idx] = 0u;
+                continue;
+            }
+            int ix16 = dx * 16;
+            int iy16 = (y - 50) * 16;
+            int r16  = fast_isqrt(ix16 * ix16 + iy16 * iy16);
+            int rr, gg, bb;
+            if (r16 < 44) {
+                rr = 8; gg = 22; bb = 48;
+            } else {
+                int t = ((r16 - 44) * 255) / 132;
+                if (t < 0) t = 0;
+                if (t > 255) t = 255;
+                rr = 95  - (t * 75) / 255;
+                gg = 205 - (t * 115) / 255;
+                bb = 255 - (t * 50) / 255;
+            }
+            if (y >= 55) {
+                int tear = 145 + tri_fast;
+                rr = rr + (((140 - rr) * tear) >> 8);
+                gg = gg + (((248 - gg) * tear) >> 8);
+                bb = 255;
+            }
+            int hl1 = (ix16 + 50) * (ix16 + 50) + (iy16 + 20) * (iy16 + 20);
+            int hl2 = (ix16 - 48) * (ix16 - 48) + (iy16 - 30) * (iy16 - 30);
+            if (hl1 < 36 * 36) {
+                int hl = 255 - (hl1 * 255) / (36 * 36);
+                rr = rr + (((255 - rr) * hl) >> 8);
+                gg = gg + (((255 - gg) * hl) >> 8);
+                bb = 255;
+            } else if (hl2 < 24 * 24) {
+                int hl = 215 - (hl2 * 215) / (24 * 24);
+                rr = rr + (((220 - rr) * hl) >> 8);
+                gg = gg + (((250 - gg) * hl) >> 8);
+                bb = 255;
+            }
+            uint16_t final_px = rgb565_lerp_0083(rgb565_from_rgb8(rr, gg, bb), cov);
+            splash_live_buf[idx] = final_px;
+            splash_live_img.alpha[idx] = (final_px == 0x0083u) ? 0u : 255u;
+        }
     }
 }
 
 static void run_tyvor_boot_splash(void) {
+    /* Paint the full 502x410 AMOLED outer bezel in exact #07101E navy (0x0083) so boot splash is 100% edge-to-edge */
+    amoled_border_be = __builtin_bswap16(0x0083u);
     set_boot_eye_blink_stage(0);
+    render_boot_eyes_smooth(100, 0, 0, 25);
 
     lv_obj_t *splash = lv_obj_create(oxbot_ui.root);
     lv_obj_remove_style_all(splash);
@@ -2420,14 +2759,13 @@ static void run_tyvor_boot_splash(void) {
     lv_obj_set_style_bg_opa(splash, LV_OPA_COVER, 0);
     lv_obj_remove_flag(splash, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Centered Official TYVOR Brand Logo Asset (220x153) */
-    int logo_x = (UI_W - TYVOR_BOOT_LOGO_W) / 2;
-    int logo_y = (UI_H - TYVOR_BOOT_LOGO_H) / 2;
+    /* Centered Official TYVOR Brand Logo Asset (edge-to-edge seamless over #07101E) */
     lv_obj_t *logo_img = lv_image_create(splash);
     lv_obj_remove_style_all(logo_img);
     lv_image_set_src(logo_img, &tyvor_boot_logo_dsc);
-    lv_obj_set_pos(logo_img, logo_x, logo_y);
-    lv_obj_set_size(logo_img, TYVOR_BOOT_LOGO_W, TYVOR_BOOT_LOGO_H);
+    lv_image_set_scale(logo_img, 376);
+    lv_image_set_antialias(logo_img, true);
+    lv_obj_center(logo_img);
 
     lv_obj_t *s_brand = lv_label_create(splash);
     lv_label_set_text(s_brand, "by SAOLATEK");
@@ -2438,36 +2776,70 @@ static void run_tyvor_boot_splash(void) {
     lv_obj_set_style_text_align(s_brand, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_letter_space(s_brand, 3, 0);
 
-    /* Natural biological eye-blinking sequence:
-     * 0 = Eyes Open, 1 = Eyelids closing, 2 = Intense squint slit, 3 = Eyes closed
-     */
-    static const uint8_t blink_timeline[] = {
-        0, 0, 0, 0, 0,
-        1, 2, 3, 2, 1, 0,       /* Blink 1 */
-        0, 0, 0,
-        1, 2, 3, 3, 2, 1, 0,    /* Blink 2 (deep blink) */
-        0, 0,
-        1, 2, 3, 2, 1, 0,       /* Quick double-blink */
-        1, 2, 1, 0,
-        0, 0, 0, 0
-    };
-    const size_t n_steps = sizeof(blink_timeline) / sizeof(blink_timeline[0]);
-    int prev_st = -1;
+    /* Draw full boot splash ONCE, then invalidate ONLY the eye strip at locked 60.0 FPS! */
+    (void)lv_timer_handler();
+    tyvor_ui321_frame(&oxbot_ui);
 
-    for (size_t s = 0; s < n_steps; ++s) {
-        int st = blink_timeline[s];
-        if (st != prev_st) {
-            prev_st = st;
-            set_boot_eye_blink_stage(st);
-            lv_obj_invalidate(logo_img);
-            (void)lv_timer_handler();
-            tyvor_ui321_frame(&oxbot_ui);
+    int64_t t_frame = esp_timer_get_time();
+    /* Relaxed 3.5-second (210 frames @ 60.0 FPS) lifelike Owl wake-up */
+    for (int f = 0; f < 210; ++f) {
+        int close_pct = 0;
+        int gaze_x16 = 0;
+        int gaze_y16 = 0;
+        int glow_pct = 96 + ((f & 15) < 8 ? (f & 7) : (7 - (f & 7)));
+
+        if (f < 28) {
+            int rem = 28 - f;
+            close_pct = (rem * rem * rem * 100) / (28 * 28 * 28);
+            glow_pct = 25 + (f * 75) / 28;
+        } else if (f < 45) {
+            /* Calm center fixation */
+        } else if (f < 53) {
+            int t = f - 45;
+            gaze_x16 = -(t * t * 44) / 49;
+            gaze_y16 = -(t * 6) / 7;
+        } else if (f < 76) {
+            gaze_x16 = -44;
+            gaze_y16 = -6;
+        } else if (f < 85) {
+            int t = f - 76;
+            gaze_x16 = -44 + (t * 88) / 8;
+            gaze_y16 = -6 + (t * 10) / 8;
+        } else if (f < 108) {
+            gaze_x16 = 44;
+            gaze_y16 = 4;
+        } else if (f < 116) {
+            int t = f - 108;
+            gaze_x16 = 44 - (t * 44) / 7;
+            gaze_y16 = 4 - (t * 4) / 7;
+        } else if (f < 122) {
+            close_pct = ((f - 116) * 100) / 5;
+        } else if (f < 125) {
+            close_pct = 100;
+        } else if (f < 138) {
+            int r = 138 - f;
+            close_pct = (r * r * r * 100) / (13 * 13 * 13);
+        } else if (f >= 164 && f < 170) {
+            close_pct = ((f - 164) * 100) / 5;
+        } else if (f >= 170 && f < 173) {
+            close_pct = 100;
+        } else if (f >= 173 && f < 186) {
+            int r = 186 - f;
+            close_pct = (r * r * r * 100) / (13 * 13 * 13);
         }
 
-        int delay_ms = (st == 0) ? 120 : 60;
-        for (int t = 0; t < delay_ms; t += 10) {
-            service_uart_bridge();
-            vTaskDelay(pdMS_TO_TICKS(10));
+        render_boot_eyes_smooth(close_pct, gaze_x16, gaze_y16, glow_pct);
+        invalidate_owl_eye_strip(logo_img);
+        (void)lv_timer_handler();
+        tyvor_ui321_frame(&oxbot_ui);
+        service_uart_bridge();
+
+        t_frame += 16667;
+        int64_t rem_us = t_frame - esp_timer_get_time();
+        if (rem_us > 1000) {
+            vTaskDelay(pdMS_TO_TICKS((uint32_t)(rem_us / 1000)));
+        } else if (rem_us < -30000) {
+            t_frame = esp_timer_get_time();
         }
     }
 
@@ -2487,7 +2859,15 @@ static unsigned g_building_page = 0;
 static lv_obj_t *w_hdr_sig_bars[FIGMA_PAGE_COUNT][4];
 static lv_obj_t *w_hdr_sig_x[FIGMA_PAGE_COUNT];
 static lv_obj_t *w_hdr_bat_fill[FIGMA_PAGE_COUNT];
+static lv_obj_t *w_hdr_bat_pct[FIGMA_PAGE_COUNT];
 static lv_obj_t *w_hdr_power_lbl[FIGMA_PAGE_COUNT];
+static lv_obj_t *w_chg_arc = NULL;
+static lv_obj_t *w_chg_halo = NULL;
+static lv_obj_t *w_chg_pct_lbl = NULL;
+static lv_obj_t *w_chg_volt_lbl = NULL;
+static lv_obj_t *w_chg_status_lbl = NULL;
+static lv_obj_t *w_chg_status_dot = NULL;
+static uint8_t   esp_off_charging_active = 0u;
 
 /* Home page live widgets */
 static lv_obj_t *w_home_hero_card;
@@ -2906,6 +3286,7 @@ static void reset_page_widgets(unsigned p) {
     memset(w_hdr_sig_bars[p], 0, sizeof(w_hdr_sig_bars[p]));
     w_hdr_sig_x[p] = NULL;
     w_hdr_bat_fill[p] = NULL;
+    w_hdr_bat_pct[p] = NULL;
     w_hdr_power_lbl[p] = NULL;
 
     if (p == FIGMA_PAGE_HOME) {
@@ -2992,6 +3373,13 @@ static void reset_page_widgets(unsigned p) {
         w_cal_ch6_lbl = NULL;
     } else if (p == FIGMA_PAGE_ABOUT) {
         memset(w_about_vals, 0, sizeof(w_about_vals));
+    } else if (p == FIGMA_PAGE_CHARGING) {
+        w_chg_arc = NULL;
+        w_chg_halo = NULL;
+        w_chg_pct_lbl = NULL;
+        w_chg_volt_lbl = NULL;
+        w_chg_status_lbl = NULL;
+        w_chg_status_dot = NULL;
     } else if (p == FIGMA_PAGE_SLEEP_SAVER) {
         w_sleep_card = NULL;
         w_sleep_owl_img = NULL;
@@ -3344,7 +3732,9 @@ static void f_sync_model_confirm_modal(int target_idx) {
     os_pending_model = target_idx;
     const tyvor_os_model_profile_t *m = &k_os_models[target_idx];
     if (w_mod_modal_name) {
-        lv_label_set_text(w_mod_modal_name, m->tab_name);
+        char sw_hdr[40];
+        snprintf(sw_hdr, sizeof(sw_hdr), "%s %.16s", os_lang_vi ? "Chuyen sang" : "Switch to", m->tab_name);
+        lv_label_set_text(w_mod_modal_name, sw_hdr);
     }
     if (w_mod_modal_card) {
         f_populate_modal_mini_preview(w_mod_modal_card, target_idx);
@@ -3485,17 +3875,19 @@ static void f_build_top_header(lv_obj_t *parent, int with_back_btn, const char *
         lv_obj_set_ext_click_area(back, 16);
         lv_obj_add_event_cb(back, on_back_btn_cb, LV_EVENT_CLICKED, NULL);
         if (section_title && section_title[0]) {
-            /* Sub-pages with a title: omit TYVOR logo (keep brand logo on Home) so title + 400mW never overlap */
-            f_label(parent, 48, 6, 128, section_title,
-                    &lv_font_montserrat_14, 0x0F2D5C, LV_TEXT_ALIGN_LEFT);
+            /* Sub-pages with a title: omit TYVOR logo so title + power/BT/signal/bat% never overlap */
+            lv_obj_t *tl = f_label(parent, 46, 6, 102, section_title,
+                                   &lv_font_montserrat_14, 0x0F2D5C, LV_TEXT_ALIGN_LEFT);
+            lv_label_set_long_mode(tl, LV_LABEL_LONG_CLIP);
         } else {
             logo_x = 46;
             f_tyvor_logo(parent, logo_x, 5, 0x0F2D5C);
         }
     } else if (section_title && section_title[0]) {
         /* Sub-pages without '<' button (Telemetry, Find, Bind): clean title flush-left */
-        f_label(parent, 14, 6, 162, section_title,
-                &lv_font_montserrat_14, 0x0F2D5C, LV_TEXT_ALIGN_LEFT);
+        lv_obj_t *tl = f_label(parent, 14, 6, 134, section_title,
+                               &lv_font_montserrat_14, 0x0F2D5C, LV_TEXT_ALIGN_LEFT);
+        lv_label_set_long_mode(tl, LV_LABEL_LONG_CLIP);
     } else {
         /* Figma Home Status Bar: Brand Logo on top-left */
         f_tyvor_logo(parent, 18, 5, 0x0F2D5C);
@@ -3507,21 +3899,25 @@ static void f_build_top_header(lv_obj_t *parent, int with_back_btn, const char *
     } else {
         snprintf(pbuf, sizeof(pbuf), "%u mW", (unsigned)k_power_mw_table[os_power_idx]);
     }
-    w_hdr_power_lbl[p] = f_label(parent, 180, 6, 54, pbuf,
+    /* Non-overlapping right-aligned status cluster:
+     * Power (148..200) | BT (204..216) | 4 Signal Bars (220..235) | Bat % (238..276) | Bat Icon (280..304) */
+    w_hdr_power_lbl[p] = f_label(parent, 148, 6, 52, pbuf,
                                  &lv_font_montserrat_12,
                                  0x020617, LV_TEXT_ALIGN_RIGHT);
-    f_label(parent, 238, 6, 14, LV_SYMBOL_BLUETOOTH, &lv_font_montserrat_12,
+    f_label(parent, 204, 6, 12, LV_SYMBOL_BLUETOOTH, &lv_font_montserrat_12,
             os_bt_enabled ? 0x0284C7 : 0x94A3B8, LV_TEXT_ALIGN_CENTER);
 
     /* 4 Signal Bars + x indicator */
     for (int i = 0; i < 4; ++i) {
         int bh = 4 + i * 3;
-        w_hdr_sig_bars[p][i] = f_rect(parent, 258 + i * 4, 18 - bh, 3, bh,
+        w_hdr_sig_bars[p][i] = f_rect(parent, 220 + i * 4, 18 - bh, 3, bh,
                                       0x94A3B8, LV_OPA_COVER, 1, 0, 0);
     }
-    w_hdr_sig_x[p] = f_label(parent, 255, 3, 10, "x", &lv_font_montserrat_12, 0x475569, LV_TEXT_ALIGN_LEFT);
+    w_hdr_sig_x[p] = f_label(parent, 217, 3, 10, "x", &lv_font_montserrat_12, 0x475569, LV_TEXT_ALIGN_LEFT);
 
-    /* Battery Icon (Tap top-right to open Quick Settings) */
+    /* TX Battery % + Icon (Tap top-right to open Quick Settings) */
+    w_hdr_bat_pct[p] = f_label(parent, 238, 6, 38, "--%",
+                               &lv_font_montserrat_12, 0x0F172A, LV_TEXT_ALIGN_RIGHT);
     lv_obj_t *bat_body = f_rect(parent, 280, 6, 22, 12, 0xFFFFFF, LV_OPA_COVER, 3, 1, 0x334155);
     (void)f_rect(parent, 302, 9, 2, 6, 0x334155, LV_OPA_COVER, 1, 0, 0);
     w_hdr_bat_fill[p] = f_rect(bat_body, 2, 2, 14, 6, 0x16A34A, LV_OPA_COVER, 1, 0, 0);
@@ -3530,7 +3926,7 @@ static void f_build_top_header(lv_obj_t *parent, int with_back_btn, const char *
     lv_obj_add_event_cb(bat_body, on_nav_btn_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)FIGMA_PAGE_QUICK_SETTINGS);
 }
 
-/* Shared 3-Tab Menu Header for Row 1: QuickSet -> Settings -> About (full-width balanced, no signal/battery) */
+/* Shared 3-Tab Menu Header for Row 1: Floating transparent text, active tab centered directly on background */
 static void f_build_menu_row_header(lv_obj_t *parent, unsigned current_page) {
     const char *tab_titles[3] = {
         os_lang_vi ? "Nhanh" : "QuickSet",
@@ -3542,16 +3938,28 @@ static void f_build_menu_row_header(lv_obj_t *parent, unsigned current_page) {
         FIGMA_PAGE_SETTINGS_MENU,
         FIGMA_PAGE_ABOUT
     };
-    for (int i = 0; i < 3; ++i) {
-        int active = (current_page == tab_pages[i]);
-        lv_obj_t *tab = f_rect(parent, 12 + i * 101, 3, 94, 22,
-                               active ? 0x1D4ED8 : 0xFFFFFF,
-                               LV_OPA_COVER, 7,
-                               1, active ? 0x1D4ED8 : 0x3B82F6);
-        f_icon_centered(tab, tab_titles[i], &lv_font_montserrat_12,
-                        active ? 0xFFFFFF : 0x334155);
-        lv_obj_add_flag(tab, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(tab, on_nav_btn_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)tab_pages[i]);
+    int cur = (current_page == FIGMA_PAGE_QUICKSET_MENU) ? 0
+              : ((current_page == FIGMA_PAGE_SETTINGS_MENU) ? 1 : 2);
+
+    /* Centered Active Title (bold, crisp dark navy + subtle 24x2 blue indicator underline) */
+    f_label(parent, 108, 7, 104, tab_titles[cur], &lv_font_montserrat_14, 0x0F2D5C, LV_TEXT_ALIGN_CENTER);
+    (void)f_rect(parent, 148, 26, 24, 2, 0x1D4ED8, LV_OPA_COVER, 1, 0, 0);
+
+    /* Left Neighbor Tab (floating subtle text, zero box/border) */
+    if (cur > 0) {
+        lv_obj_t *lbtn = f_rect(parent, 14, 4, 92, 24, 0xFFFFFF, LV_OPA_TRANSP, 0, 0, 0);
+        lv_obj_t *llbl = f_label(lbtn, 0, 5, 92, tab_titles[cur - 1], &lv_font_montserrat_12, 0x475569, LV_TEXT_ALIGN_RIGHT);
+        lv_obj_set_style_text_opa(llbl, 185, 0);
+        lv_obj_add_flag(lbtn, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(lbtn, on_nav_btn_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)tab_pages[cur - 1]);
+    }
+    /* Right Neighbor Tab (floating subtle text, zero box/border) */
+    if (cur < 2) {
+        lv_obj_t *rbtn = f_rect(parent, 214, 4, 92, 24, 0xFFFFFF, LV_OPA_TRANSP, 0, 0, 0);
+        lv_obj_t *rlbl = f_label(rbtn, 0, 5, 92, tab_titles[cur + 1], &lv_font_montserrat_12, 0x475569, LV_TEXT_ALIGN_LEFT);
+        lv_obj_set_style_text_opa(rlbl, 185, 0);
+        lv_obj_add_flag(rbtn, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(rbtn, on_nav_btn_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)tab_pages[cur + 1]);
     }
 }
 
@@ -4034,6 +4442,47 @@ static void f_build_home_page(lv_obj_t *p) {
 #include "pages/ui_settings.c"
 
 /* Ensure persistent root & specific page container are built without reloading other screens */
+static void f_build_charging_page(lv_obj_t *p) {
+    /* Pure AMOLED Black (#000000) Off-Mode USB-C Charging Screen */
+    lv_obj_t *bg = f_rect(p, 0, 0, 320, 240, 0x000000, LV_OPA_COVER, 0, 0, 0);
+
+    /* Outer breathing halo circle (centered at 160, 100) */
+    w_chg_halo = f_rect(bg, 90, 30, 140, 140, 0x052E16, LV_OPA_COVER, 70, 2, 0x16A34A);
+
+    /* Progress Arc (0..100%) */
+    w_chg_arc = lv_arc_create(bg);
+    lv_obj_set_pos(w_chg_arc, SX(96), SY(36));
+    lv_obj_set_size(w_chg_arc, SX(128), SY(128));
+    lv_arc_set_rotation(w_chg_arc, 270);
+    lv_arc_set_bg_angles(w_chg_arc, 0, 360);
+    lv_arc_set_range(w_chg_arc, 0, 100);
+    lv_arc_set_value(w_chg_arc, 0);
+    lv_obj_remove_style(w_chg_arc, NULL, LV_PART_KNOB);
+    lv_obj_remove_flag(w_chg_arc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_arc_width(w_chg_arc, SX(9), LV_PART_MAIN);
+    lv_obj_set_style_arc_width(w_chg_arc, SX(9), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(w_chg_arc, lv_color_hex(0x1E293B), LV_PART_MAIN);
+    lv_obj_set_style_arc_color(w_chg_arc, lv_color_hex(0x22C55E), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(w_chg_arc, true, LV_PART_INDICATOR);
+
+    /* Inner pure black core for crisp contrast */
+    (void)f_rect(bg, 108, 48, 104, 104, 0x000000, LV_OPA_COVER, 52, 0, 0);
+
+    /* Bold Percentage + Live Voltage inside ring */
+    w_chg_pct_lbl  = f_label(bg, 104, 78, 112, "--%", &lv_font_montserrat_28, 0xF8FAFC, LV_TEXT_ALIGN_CENTER);
+    w_chg_volt_lbl = f_label(bg, 110, 114, 100, "--.-- V", &lv_font_montserrat_14, 0x94A3B8, LV_TEXT_ALIGN_CENTER);
+
+    /* Compact Floating Status Pill */
+    lv_obj_t *pill = f_rect(bg, 96, 178, 128, 28, 0x0F172A, LV_OPA_COVER, 14, 1, 0x1E293B);
+    w_chg_status_dot = f_rect(pill, 12, 10, 8, 8, 0x22C55E, LV_OPA_COVER, 4, 0, 0);
+    w_chg_status_lbl = f_label(pill, 24, 6, 94, os_lang_vi ? "DANG SAC" : "CHARGING",
+                               &lv_font_montserrat_12, 0xE2E8F0, LV_TEXT_ALIGN_CENTER);
+
+    /* Subtle wake hint */
+    f_label(bg, 20, 214, 280, os_lang_vi ? "Giu nut nguon 1.5s de bat may" : "Hold Power 1.5s to turn on",
+            &lv_font_montserrat_12, 0x475569, LV_TEXT_ALIGN_CENTER);
+}
+
 static void f_ensure_page_built(unsigned page) {
     if (page >= FIGMA_PAGE_COUNT) return;
 
@@ -4145,6 +4594,9 @@ static void f_ensure_page_built(unsigned page) {
         case FIGMA_PAGE_ABOUT:
             f_build_about_page(page_containers[page]);
             break;
+        case FIGMA_PAGE_CHARGING:
+            f_build_charging_page(page_containers[page]);
+            break;
         case FIGMA_PAGE_SLEEP_SAVER:
         default:
             f_build_sleep_saver_page(page_containers[page]);
@@ -4212,6 +4664,19 @@ static int ch_raw_to_pct(int16_t raw) {
     /* TYVOR Core channels are -1000..+1000 */
     int pct = (int)raw / 10;
     if (pct < -100) pct = -100;
+    if (pct > 100) pct = 100;
+    return pct;
+}
+
+static int calc_tx_bat_pct(uint16_t mv) {
+    if (mv < 2500u) return -1;
+    int pct;
+    if (mv >= 5200u) {
+        pct = ((int)mv - 6400) * 100 / (8350 - 6400);
+    } else {
+        pct = ((int)mv - 3200) * 100 / (4180 - 3200);
+    }
+    if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
     return pct;
 }
@@ -4342,7 +4807,34 @@ static void f_update_live_ui(uint64_t now) {
             else lv_obj_remove_flag(w_hdr_sig_x[cur_p], LV_OBJ_FLAG_HIDDEN);
         }
     }
-    /* Top-right header battery icon = Handset (TX) battery; Bottom-left Home card = Drone battery */
+    /* Top-right header battery % + fill bar = Handset (TX) battery from STM32 PC0 */
+    static int prev_tx_pct = -99;
+    static uint8_t prev_tx_chg = 0xFFu;
+    int tx_pct = (link_ok && g_esp_hw.valid) ? calc_tx_bat_pct(g_esp_hw.tx_bat_mv) : -1;
+    uint8_t tx_chg = (link_ok && g_esp_hw.valid && (g_esp_hw.hw_flags & TYVOR_HW_FLAG_CHARGING)) ? 1u : 0u;
+    if (tx_pct != prev_tx_pct || tx_chg != prev_tx_chg || page_changed) {
+        prev_tx_pct = tx_pct;
+        prev_tx_chg = tx_chg;
+        uint32_t tx_col = tx_chg ? 0x16A34A : ((tx_pct < 0) ? 0x94A3B8 : ((tx_pct > 40) ? 0x16A34A : ((tx_pct > 20) ? 0xF59E0B : 0xDC2626)));
+        if (w_hdr_bat_pct[cur_p]) {
+            char bpbuf[12];
+            if (tx_pct >= 0) {
+                snprintf(bpbuf, sizeof(bpbuf), tx_chg ? "+%d%%" : "%d%%", tx_pct);
+            } else {
+                snprintf(bpbuf, sizeof(bpbuf), "--%%");
+            }
+            tyvor_ui321_text(w_hdr_bat_pct[cur_p], bpbuf);
+            lv_obj_set_style_text_color(w_hdr_bat_pct[cur_p],
+                                        lv_color_hex(tx_chg ? 0x16A34A : ((tx_pct >= 0 && tx_pct <= 20) ? 0xDC2626 : 0x0F172A)), 0);
+        }
+        if (w_hdr_bat_fill[cur_p]) {
+            int fw = (tx_pct >= 0) ? (2 + (tx_pct * 14) / 100) : 6;
+            if (fw > 16) fw = 16;
+            lv_obj_set_width(w_hdr_bat_fill[cur_p], SX(fw));
+            lv_obj_set_style_bg_color(w_hdr_bat_fill[cur_p], lv_color_hex(tx_col), 0);
+        }
+    }
+    /* Bottom-left Home card = Drone battery (CRSF 0x08) */
     unsigned live_bat_mv = (link_ok && (snap->telemetry.valid & TYVOR_T_BATTERY)) ? (unsigned)snap->telemetry.battery_mv : 0u;
 
     /* 2. Update HOME Screen */
@@ -4951,39 +5443,125 @@ static void f_update_live_ui(uint64_t now) {
         }
     }
 
-    /* 7. Update SLEEP / SCREEN SAVER: Multi-Mood Owl Eyes (Blink, Happy, Wink, Sad, Angry, Sleep Zzz) */
-    if (figma_page == FIGMA_PAGE_SLEEP_SAVER && w_sleep_owl_img) {
-        /* 12000ms expressive cycle: Open -> Blink -> Happy -> Wink -> Sad -> Angry -> Sleep (Zzz) */
-        uint32_t phase_ms = (uint32_t)(now % 12000ULL);
-        int st = 0;
-        if (phase_ms < 1200u) st = 0;            /* Open */
-        else if (phase_ms < 1270u) st = 1;       /* Blink */
-        else if (phase_ms < 1340u) st = 2;
-        else if (phase_ms < 1460u) st = 3;
-        else if (phase_ms < 1530u) st = 2;
-        else if (phase_ms < 1600u) st = 1;
-        else if (phase_ms < 3100u) st = 5;       /* Happy (^ ^) */
-        else if (phase_ms < 3200u) st = 2;
-        else if (phase_ms < 3320u) st = 3;
-        else if (phase_ms < 3400u) st = 1;
-        else if (phase_ms < 4100u) st = 0;       /* Open */
-        else if (phase_ms < 4700u) st = 7;       /* Wink */
-        else if (phase_ms < 4850u) st = 0;
-        else if (phase_ms < 6400u) st = 6;       /* Sad */
-        else if (phase_ms < 6520u) st = 2;
-        else if (phase_ms < 6640u) st = 3;
-        else if (phase_ms < 6720u) st = 1;
-        else if (phase_ms < 8500u) st = 4;       /* Angry */
-        else if (phase_ms < 8620u) st = 2;
-        else if (phase_ms < 11600u) st = 8;      /* Sleep (◡ ◡ + Zzz) */
-        else if (phase_ms < 11750u) st = 2;      /* Wake blink */
-        else if (phase_ms < 11850u) st = 1;
-        else st = 0;
+    /* 9. Update OFF-MODE USB-C CHARGING Screen (Breathing halo + live % + voltage) */
+    if (figma_page == FIGMA_PAGE_CHARGING) {
+        static uint64_t next_chg_anim_ms = 0u;
+        if (now >= next_chg_anim_ms) {
+            next_chg_anim_ms = now + 80u;
+            int pct = g_esp_hw.valid ? calc_tx_bat_pct(g_esp_hw.tx_bat_mv) : -1;
+            int is_full = (g_esp_hw.valid && (g_esp_hw.hw_flags & TYVOR_HW_FLAG_CHG_OK) &&
+                           !(g_esp_hw.hw_flags & TYVOR_HW_FLAG_CHARGING)) || (pct >= 99);
+            uint32_t ph = (uint32_t)(now % 2000u);
+            int pulse_hi = (ph < 1000u) ? 1 : 0;
+            uint32_t main_col = is_full ? 0x22C55E : ((pct >= 0 && pct <= 20) ? 0xF59E0B : 0x22C55E);
+            uint32_t halo_bg  = is_full ? 0x052E16 : (pulse_hi ? 0x064E3B : 0x022C22);
 
-        if (st != last_sleep_blink_stage) {
-            last_sleep_blink_stage = st;
-            set_boot_eye_blink_stage(st);
-            lv_obj_invalidate(w_sleep_owl_img);
+            if (w_chg_halo) {
+                lv_obj_set_style_bg_color(w_chg_halo, lv_color_hex(halo_bg), 0);
+                lv_obj_set_style_border_color(w_chg_halo, lv_color_hex(pulse_hi ? main_col : 0x15803D), 0);
+            }
+            if (w_chg_arc) {
+                int anim_pct = (pct >= 0) ? pct : (int)((now / 30u) % 100u);
+                lv_arc_set_value(w_chg_arc, anim_pct);
+                lv_obj_set_style_arc_color(w_chg_arc, lv_color_hex(main_col), LV_PART_INDICATOR);
+            }
+            if (w_chg_pct_lbl) {
+                char pbuf[12];
+                if (pct >= 0) snprintf(pbuf, sizeof(pbuf), "%d%%", pct);
+                else          snprintf(pbuf, sizeof(pbuf), "--%%");
+                tyvor_ui321_text(w_chg_pct_lbl, pbuf);
+            }
+            if (w_chg_volt_lbl) {
+                char vbuf[16];
+                if (g_esp_hw.valid && g_esp_hw.tx_bat_mv >= 2500u) {
+                    snprintf(vbuf, sizeof(vbuf), "%u.%02u V",
+                             (unsigned)(g_esp_hw.tx_bat_mv / 1000u),
+                             (unsigned)((g_esp_hw.tx_bat_mv % 1000u) / 10u));
+                } else {
+                    snprintf(vbuf, sizeof(vbuf), "USB 5V");
+                }
+                tyvor_ui321_text(w_chg_volt_lbl, vbuf);
+            }
+            if (w_chg_status_lbl) {
+                tyvor_ui321_text(w_chg_status_lbl,
+                                 is_full ? (os_lang_vi ? "DAY PIN" : "CHARGED")
+                                         : (os_lang_vi ? "DANG SAC" : "CHARGING"));
+            }
+            if (w_chg_status_dot) {
+                lv_obj_set_style_bg_color(w_chg_status_dot,
+                                          lv_color_hex((is_full || pulse_hi) ? main_col : 0x0F172A), 0);
+            }
+        }
+    }
+
+    /* 7. Update SLEEP / SCREEN SAVER: Unified 60.0 FPS Lifelike Multi-Mood Owl Eyes */
+    if (figma_page == FIGMA_PAGE_SLEEP_SAVER && w_sleep_owl_img) {
+        uint32_t phase_ms = (uint32_t)(now % 12000ULL);
+        static uint64_t next_eye_60fps_ms = 0u;
+        int st = 0;
+        uint32_t mood_dt = 0u;
+        int use_smooth = 0;
+        int sm_close = 0, sm_gx16 = 0, sm_gy16 = 0;
+        int sm_glow = 92 + (int)((now / 40ULL) % 12ULL);
+
+        if (phase_ms < 1200u) {
+            use_smooth = 1;
+            if (phase_ms < 160u)      sm_gx16 = -(int)((phase_ms * 44u) / 160u);
+            else if (phase_ms < 520u) sm_gx16 = -44;
+            else if (phase_ms < 680u) sm_gx16 = -44 + (int)(((phase_ms - 520u) * 88u) / 160u);
+            else if (phase_ms < 1020u) sm_gx16 = 44;
+            else                      sm_gx16 = 44 - (int)(((phase_ms - 1020u) * 44u) / 180u);
+        } else if (phase_ms < 1540u) {
+            use_smooth = 1;
+            uint32_t dt = phase_ms - 1200u;
+            if (dt < 85u)       sm_close = (int)((dt * 100u) / 85u);
+            else if (dt < 125u) sm_close = 100;
+            else {
+                uint32_t r = 340u - dt;
+                sm_close = (int)((r * r * 100u) / (215u * 215u));
+            }
+        } else if (phase_ms < 3100u) {
+            st = 5; mood_dt = phase_ms - 1540u;
+        } else if (phase_ms < 3420u) {
+            use_smooth = 1;
+            uint32_t dt = phase_ms - 3100u;
+            sm_close = (dt < 110u) ? (int)((dt * 100u) / 110u) : (int)(((320u - dt) * 100u) / 210u);
+        } else if (phase_ms < 4100u) {
+            use_smooth = 1;
+            sm_gx16 = (phase_ms < 3750u) ? 28 : 0;
+        } else if (phase_ms < 4750u) {
+            st = 7; mood_dt = phase_ms - 4100u;
+        } else if (phase_ms < 4950u) {
+            use_smooth = 1;
+        } else if (phase_ms < 6400u) {
+            st = 6; mood_dt = phase_ms - 4950u;
+        } else if (phase_ms < 6740u) {
+            use_smooth = 1;
+            uint32_t dt = phase_ms - 6400u;
+            sm_close = (dt < 110u) ? (int)((dt * 100u) / 110u) : (int)(((340u - dt) * 100u) / 230u);
+        } else if (phase_ms < 8500u) {
+            st = 4; mood_dt = phase_ms - 6740u;
+        } else if (phase_ms < 11550u) {
+            st = 8; mood_dt = phase_ms - 8500u;
+        } else {
+            use_smooth = 1;
+            uint32_t r = 12000u - phase_ms;
+            sm_close = (int)((r * r * 100u) / (450u * 450u));
+        }
+
+        if (now >= next_eye_60fps_ms) {
+            next_eye_60fps_ms = now + 16u;
+            if (last_sleep_blink_stage != 99) {
+                set_boot_eye_blink_stage(0);
+                last_sleep_blink_stage = 99;
+                lv_obj_invalidate(w_sleep_owl_img);
+            }
+            if (use_smooth) {
+                render_boot_eyes_smooth(sm_close, sm_gx16, sm_gy16, sm_glow);
+            } else {
+                render_sleep_mood_smooth(st, mood_dt, now);
+            }
+            invalidate_owl_eye_strip(w_sleep_owl_img);
         }
 
         int z_step = (st == 8) ? (int)((phase_ms - 8620u) / 350u) % 4 : -1;
@@ -5084,12 +5662,29 @@ void app_main(void) {
     last_user_activity_ms = now;
     uint64_t id = fresh_boot_id();
     uart_ready = init_uart();
+#if TYVOR_V2_HARDWARE
+    /* TYVOR PRO V2: GPIO17 = ESP_HEARTBEAT LED (D17); gimbals come from STM32F407 over Protocol v2 */
+    {
+        gpio_config_t hb_io = {
+            .pin_bit_mask = (1ULL << ESP_HEARTBEAT_GPIO),
+            .mode = GPIO_MODE_OUTPUT,
+            .pull_up_en = GPIO_PULLUP_DISABLE,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .intr_type = GPIO_INTR_DISABLE,
+        };
+        gpio_config(&hb_io);
+        gpio_set_level(ESP_HEARTBEAT_GPIO, 1);
+    }
+    (void)init_gimbal_adc;
+#else
     init_gimbal_adc();
+#endif
     tyvor_async_tx_init(&tx_queue, tx_start, tx_state, tx_abort, NULL);
     tyvor_bench_transport_init(&uart_transport, write_uart, NULL, uart_ready);
     if (tyvor_ui_endpoint_init(&ui_endpoint, id, tyvor_bench_transport_write, &uart_transport, now) != 0) {
         abort();
     }
+    tyvor_ui_endpoint_set_ext_rx(&ui_endpoint, on_esp_ext_hw_rx, NULL);
 
     amoled_co5300_init();
     amoled_touch_init();
@@ -5247,7 +5842,12 @@ void app_main(void) {
     ESP_LOGI(TAG, "DIAG TE edges after HOME (200ms): %d (level=%d) page=%u sleep=%d br=%d",
              amoled_count_te_edges(200), gpio_get_level(AMOLED_TE_GPIO),
              figma_page, sleep_active, os_brightness_pct);
+#if !TYVOR_V2_HARDWARE
     (void)tyvor_usb_hid_init();
+#else
+    /* TYVOR PRO V2: USB HID is on STM32 PA11/PA12; ESP32 GPIO19/20 (J32) stays native USB Serial/JTAG */
+    (void)tyvor_usb_hid_init;
+#endif
 
     now = millis();
     last_user_activity_ms = now;
@@ -5272,9 +5872,21 @@ void app_main(void) {
         if (g_snap_anim.active) {
             tyvor_snap_anim_step(now);
         }
+#if !TYVOR_V2_HARDWARE
         if (!ui_motion_now) {
             service_gimbal_adc(now);
         }
+#else
+        (void)service_gimbal_adc;
+        /* TYVOR PRO V2 Heartbeat LED (D17 on GPIO17): double-pulse when STM32 link ready, 1Hz otherwise */
+        {
+            uint32_t tm = (uint32_t)(now % 1000u);
+            int hb = ui_endpoint.link.ready
+                     ? ((tm < 100u || (tm >= 200u && tm < 300u)) ? 1 : 0)
+                     : (tm < 500u ? 1 : 0);
+            gpio_set_level(ESP_HEARTBEAT_GPIO, hb);
+        }
+#endif
 
         if (ui_endpoint.link.ready && !prev_link_ready) {
             prev_link_ready = 1;
@@ -5285,6 +5897,7 @@ void app_main(void) {
         }
         os_sync_poll(now);
 
+#if !TYVOR_V2_HARDWARE
         /* Automatic UART TX/RX crossover detection (17/18 <-> 18/17) if no frames received */
         if (ui_endpoint.link.parser.stats.frames == 0 && now - last_pin_check_ms >= 1500) {
             last_pin_check_ms = now;
@@ -5295,6 +5908,10 @@ void app_main(void) {
             (void)uart_set_pin(BRIDGE_UART, tx_pin, rx_pin, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
             gpio_set_pull_mode(rx_pin, GPIO_PULLUP_ONLY);
         }
+#else
+        (void)last_pin_check_ms;
+        (void)uart_swapped;
+#endif
 
         /* Handle ESP32-S3 BOOT Button (GPIO0, active LOW):
          *  - Short press: Wake from Sleep or cycle to next Figma screen
@@ -5374,12 +5991,37 @@ void app_main(void) {
             tyvor_usb_hid_send(c1, c2, c3, c4, c5, c6, btns);
         }
 
-        if (os_sleep_timeout_sec > 0 && !sleep_active &&
+        /* Off-Mode USB-C Charging Mode sync from STM32 (TYVOR_HW_FLAG_OFF_CHARGE) */
+        int off_chg_now = (ui_endpoint.link.ready && g_esp_hw.valid &&
+                           (g_esp_hw.hw_flags & TYVOR_HW_FLAG_OFF_CHARGE)) ? 1 : 0;
+        if (off_chg_now && !esp_off_charging_active) {
+            esp_off_charging_active = 1u;
+            last_user_activity_ms = now;
+            co5300_set_brightness(0x55u);
+            f_open_page(FIGMA_PAGE_CHARGING);
+        } else if (!off_chg_now && esp_off_charging_active) {
+            esp_off_charging_active = 0u;
+            f_apply_screen_brightness(os_brightness_pct);
+            f_open_page(FIGMA_PAGE_HOME);
+        }
+        if (esp_off_charging_active) {
+            static uint8_t chg_dimmed = 0u;
+            int should_dim = (now >= last_user_activity_ms && (now - last_user_activity_ms) >= 15000ULL) ? 1 : 0;
+            if (should_dim && !chg_dimmed) {
+                chg_dimmed = 1u;
+                co5300_set_brightness(0x10u);
+            } else if (!should_dim && chg_dimmed) {
+                chg_dimmed = 0u;
+                co5300_set_brightness(0x55u);
+            }
+        }
+
+        if (!esp_off_charging_active && os_sleep_timeout_sec > 0 && !sleep_active &&
             !touch_down && qs_slider_drag == 0 &&
             g_trans.state == TYVOR_TRANS_IDLE &&
             !os_stick_cal_active && !os_bind_active && !os_finder_active &&
             w_usb_modal_overlay == NULL && !tyvor_keyboard_is_open() && os_usb_mode != TYVOR_USB_MODE_SIM &&
-            figma_page != FIGMA_PAGE_SLEEP_SAVER &&
+            figma_page != FIGMA_PAGE_SLEEP_SAVER && figma_page != FIGMA_PAGE_CHARGING &&
             now >= last_user_activity_ms &&
             (now - last_user_activity_ms >= (uint64_t)os_sleep_timeout_sec * 1000ULL)) {
             ESP_LOGI("SLEEP", "Auto-sleep after %us idle (page=%u)", (unsigned)os_sleep_timeout_sec, figma_page);
@@ -5392,8 +6034,10 @@ void app_main(void) {
             /* Always-fast 15.2ms LUT transpose (eliminates 40.9ms 2D Bilinear settle spikes & redundant redraws) */
             int motion_now = ui_motion_now;
             amoled_fast_motion = 1;
-            amoled_border_be = (figma_page == 0xFFu || figma_page == FIGMA_PAGE_SLEEP_SAVER)
-                               ? 0x0000u : __builtin_bswap16(0xB6BEu);
+            amoled_border_be = (figma_page == FIGMA_PAGE_CHARGING) ? 0x0000u
+                               : ((figma_page == 0xFFu || figma_page == FIGMA_PAGE_SLEEP_SAVER)
+                                  ? __builtin_bswap16(0x0083u)
+                                  : __builtin_bswap16(0xB6BEu));
             /* Mirror idle full/partial page renders into PSRAM native snapshot for 60Hz zero-render swipes */
             amoled_capture_slot = (!g_trans_using_snap && !g_snap_anim.active &&
                                    g_trans.state == TYVOR_TRANS_IDLE && lv_anim_count_running() == 0)

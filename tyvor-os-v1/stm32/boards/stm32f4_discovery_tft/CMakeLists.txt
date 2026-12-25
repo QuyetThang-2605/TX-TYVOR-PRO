@@ -21,6 +21,8 @@ include("${TYVOR_ROOT}/stm32/engine/sources.cmake")
 add_executable(tyvor_discovery_tft
   main.c
   tyvor_sd_spi.c
+  tyvor_flash_store.c
+  tyvor_v2_hw.c
   "${TYVOR_ROOT}/stm32/boards/stm32f4_discovery/discovery_demo.c"
   "${TYVOR_ROOT}/stm32/Core/Src/tyvor_bridge.c"
   "${TYVOR_ROOT}/stm32/engine/tyvor_core_bridge.c"
@@ -42,7 +44,7 @@ add_executable(tyvor_discovery_tft
   "${HAL}/Src/stm32f4xx_hal.c" "${HAL}/Src/stm32f4xx_hal_adc.c" "${HAL}/Src/stm32f4xx_hal_cortex.c"
   "${HAL}/Src/stm32f4xx_hal_rcc.c" "${HAL}/Src/stm32f4xx_hal_rcc_ex.c"
   "${HAL}/Src/stm32f4xx_hal_flash.c" "${HAL}/Src/stm32f4xx_hal_flash_ex.c"
-  "${HAL}/Src/stm32f4xx_hal_gpio.c" "${HAL}/Src/stm32f4xx_hal_iwdg.c"
+  "${HAL}/Src/stm32f4xx_hal_gpio.c" "${HAL}/Src/stm32f4xx_hal_i2c.c" "${HAL}/Src/stm32f4xx_hal_iwdg.c"
   "${HAL}/Src/stm32f4xx_hal_pwr.c" "${HAL}/Src/stm32f4xx_hal_pwr_ex.c"
   "${HAL}/Src/stm32f4xx_hal_dma.c" "${HAL}/Src/stm32f4xx_hal_spi.c"
   "${HAL}/Src/stm32f4xx_hal_uart.c" "${HAL}/Src/stm32f4xx_hal_rng.c")

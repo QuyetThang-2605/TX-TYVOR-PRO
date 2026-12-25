@@ -681,8 +681,9 @@ static void f_build_sleep_saver_page(lv_obj_t *p) {
     w_sleep_owl_img = lv_image_create(w_sleep_card);
     lv_obj_remove_style_all(w_sleep_owl_img);
     lv_image_set_src(w_sleep_owl_img, &tyvor_boot_logo_dsc);
-    lv_obj_set_pos(w_sleep_owl_img, (UI_W - TYVOR_BOOT_LOGO_W) / 2, (UI_H - TYVOR_BOOT_LOGO_H) / 2);
-    lv_obj_set_size(w_sleep_owl_img, TYVOR_BOOT_LOGO_W, TYVOR_BOOT_LOGO_H);
+    lv_image_set_scale(w_sleep_owl_img, 376);
+    lv_image_set_antialias(w_sleep_owl_img, true);
+    lv_obj_center(w_sleep_owl_img);
 
     /* Floating "z z Z" sleep indicators (visible during sleep stage) */
     w_sleep_zzz[0] = f_label(w_sleep_card, 212, 77, 20, "z", &lv_font_montserrat_12, 0x38BDF8, LV_TEXT_ALIGN_CENTER);

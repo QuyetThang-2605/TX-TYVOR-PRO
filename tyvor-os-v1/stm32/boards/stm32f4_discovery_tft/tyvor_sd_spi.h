@@ -39,6 +39,6 @@ int  tyvor_sd_card_inserted(void);
 int  tyvor_sd_mount(void);
 int  tyvor_sd_read_block(uint32_t lba, uint8_t buf[512]);
 int  tyvor_sd_write_block(uint32_t lba, const uint8_t buf[512]);
-void tyvor_sd_poll(uint64_t now_ms);
+void tyvor_sd_poll(uint64_t now_ms, int allow_mount);
 
 #endif /* TYVOR_SD_SPI_H */

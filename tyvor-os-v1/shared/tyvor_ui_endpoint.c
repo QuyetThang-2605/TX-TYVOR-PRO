@@ -2,6 +2,10 @@
 #include <string.h>
 static void received(void *ctx,const tyvor_frame_t *f,uint64_t now) {
     tyvor_ui_endpoint_t *e=ctx;
+    if(f->type==TYVOR_DIAGNOSTIC && f->length>=2 && f->payload[0]==0x54u && f->payload[1]==0x48u) {
+        if(e->ext_rx_cb) e->ext_rx_cb(e->ext_rx_ctx,f->payload,f->length,now);
+        return;
+    }
     if(f->type==TYVOR_DIAGNOSTIC && f->length && f->payload[0]==TYVOR_CORE_MAGIC) {
         tyvor_core_snapshot_t part={0};unsigned kind;uint16_t age;
         uint64_t owner=e->owner_now>now?e->owner_now:now;
@@ -47,4 +51,11 @@ void tyvor_ui_endpoint_poll(tyvor_ui_endpoint_t *e,uint64_t now) {
 int tyvor_ui_endpoint_request(tyvor_ui_endpoint_t *e,uint8_t op,uint8_t page) {
     uint8_t b[2]={op,page};if(!e)return -1;
     return tyvor_link_send(&e->link,TYVOR_UI_REQUEST,b,2);
+}
+void tyvor_ui_endpoint_set_ext_rx(tyvor_ui_endpoint_t *e,tyvor_ui_ext_rx_fn fn,void *ctx) {
+    if(e) {e->ext_rx_cb=fn;e->ext_rx_ctx=ctx;}
+}
+int tyvor_ui_endpoint_send_ext(tyvor_ui_endpoint_t *e,const uint8_t *payload,uint8_t len) {
+    if(!e || !payload || !len || len>TYVOR_PAYLOAD_MAX || !e->link.ready) return -1;
+    return tyvor_link_send(&e->link,TYVOR_DIAGNOSTIC,payload,len);
 }

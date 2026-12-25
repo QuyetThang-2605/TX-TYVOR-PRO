@@ -6,6 +6,10 @@ static uint8_t read_request(void *ctx,uint8_t opcode,uint8_t page) {
 }
 static void read_packet(void *ctx,const tyvor_frame_t *f,uint64_t now) {
     tyvor_core_bridge_t *b=ctx;uint32_t token;
+    if(f->length>=2 && f->payload[0]==0x54u && f->payload[1]==0x43u) {
+        if(b->ext_rx_cb) b->ext_rx_cb(b->ext_rx_ctx,f->payload,f->length,now);
+        return;
+    }
     if(tyvor_read_decode(f->payload,f->length,&token))return;
     if(b->session_count!=b->transport.link.stats.sessions) {
         b->session_count=b->transport.link.stats.sessions;b->read_token=0;b->response_active=0;
@@ -25,6 +29,9 @@ int tyvor_core_bridge_init(tyvor_core_bridge_t *b,const tyvor_core_t *core,uint6
         tyvor_bridge_set_read_packet(&b->transport,read_packet,b);
     }
     return result;
+}
+void tyvor_core_bridge_set_ext_rx(tyvor_core_bridge_t *b,tyvor_core_ext_rx_fn fn,void *ctx) {
+    if(b) {b->ext_rx_cb=fn;b->ext_rx_ctx=ctx;}
 }
 int tyvor_core_bridge_feed(tyvor_core_bridge_t *b,const uint8_t *bytes,size_t n,uint64_t now) {
     return b?tyvor_bridge_receive(&b->transport,bytes,n,now):-1;

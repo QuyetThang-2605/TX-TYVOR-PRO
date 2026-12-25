@@ -14,17 +14,25 @@ static lv_obj_t *f_render_mini_widget_slot(lv_obj_t *p, int x, int y, int w, int
     switch (widget_id) {
     case TYVOR_WIDGET_VOLT: {
         uint32_t vc = (color_id == 0u) ? 0x16A34A : ((color_id == 1u) ? 0x0284C7 : 0xDC2626);
-        f_label(mc, 0, 2, w, m->volt_str, &lv_font_montserrat_12, 0x0F172A, LV_TEXT_ALIGN_CENTER);
         int bw = w - 10;
         if (bw < 14) bw = 14;
-        lv_obj_t *trk = f_rect(mc, (w - bw) / 2, (h >= 38) ? 18 : 15, bw, 4, 0xCBD5E1, LV_OPA_COVER, 2, 0, 0);
-        (void)f_rect(trk, 0, 0, (bw * 36) / 100, 4, vc, LV_OPA_COVER, 2, 0, 0);
-        int bx = (w - 14) / 2;
-        int by = h - 11;
-        (void)f_rect(mc, bx + 2, by - 2, 3, 2, vc, LV_OPA_COVER, 1, 0, 0);
-        (void)f_rect(mc, bx + 9, by - 2, 3, 2, vc, LV_OPA_COVER, 1, 0, 0);
-        lv_obj_t *bb = f_rect(mc, bx, by, 14, 8, vc, LV_OPA_COVER, 2, 0, 0);
-        (void)f_rect(bb, 4, 2, 6, 4, 0xFFFFFF, LV_OPA_COVER, 1, 0, 0);
+        if (h < 36) {
+            /* Compact modal mini-card: clean voltage + progress bar, zero overlap */
+            lv_obj_t *vl = f_label(mc, 1, 2, w - 2, m->volt_str, &lv_font_montserrat_12, 0x0F172A, LV_TEXT_ALIGN_CENTER);
+            lv_label_set_long_mode(vl, LV_LABEL_LONG_CLIP);
+            lv_obj_t *trk = f_rect(mc, (w - bw) / 2, h - 7, bw, 4, 0xCBD5E1, LV_OPA_COVER, 2, 0, 0);
+            (void)f_rect(trk, 0, 0, (bw * 36) / 100, 4, vc, LV_OPA_COVER, 2, 0, 0);
+        } else {
+            f_label(mc, 0, 2, w, m->volt_str, &lv_font_montserrat_12, 0x0F172A, LV_TEXT_ALIGN_CENTER);
+            lv_obj_t *trk = f_rect(mc, (w - bw) / 2, 18, bw, 4, 0xCBD5E1, LV_OPA_COVER, 2, 0, 0);
+            (void)f_rect(trk, 0, 0, (bw * 36) / 100, 4, vc, LV_OPA_COVER, 2, 0, 0);
+            int bx = (w - 14) / 2;
+            int by = h - 11;
+            (void)f_rect(mc, bx + 2, by - 2, 3, 2, vc, LV_OPA_COVER, 1, 0, 0);
+            (void)f_rect(mc, bx + 9, by - 2, 3, 2, vc, LV_OPA_COVER, 1, 0, 0);
+            lv_obj_t *bb = f_rect(mc, bx, by, 14, 8, vc, LV_OPA_COVER, 2, 0, 0);
+            (void)f_rect(bb, 4, 2, 6, 4, 0xFFFFFF, LV_OPA_COVER, 1, 0, 0);
+        }
         break;
     }
     case TYVOR_WIDGET_ALT: {
@@ -71,8 +79,15 @@ static lv_obj_t *f_render_mini_widget_slot(lv_obj_t *p, int x, int y, int w, int
     }
     case TYVOR_WIDGET_MODE: {
         uint32_t mc_col = ((model_idx & 3) == 0) ? 0xD97706 : 0x0284C7;
-        f_label(mc, 0, 2, w, m->mode_name, &lv_font_montserrat_12, mc_col, LV_TEXT_ALIGN_CENTER);
-        int iy = h - 19;
+        int iy;
+        if (h < 36) {
+            /* Compact modal mini-card: centered crisp vehicle icon only (prevents text/icon collision) */
+            iy = (h - 16) / 2;
+            if (iy < 3) iy = 3;
+        } else {
+            f_label(mc, 0, 2, w, m->mode_name, &lv_font_montserrat_12, mc_col, LV_TEXT_ALIGN_CENTER);
+            iy = h - 19;
+        }
         if ((model_idx & 3) == 0) {
             f_draw_cru_rover_icon(mc, w / 2, iy, 0x0F2D5C);
         } else if ((model_idx & 3) == 1) {
@@ -251,7 +266,7 @@ static void f_populate_home_preview_inside_card(lv_obj_t *card, int cw, int ch, 
 static void f_populate_modal_mini_preview(lv_obj_t *card, int model_idx) {
     if (!card) return;
     lv_obj_clean(card);
-    f_populate_home_preview_inside_card(card, 172, 100, model_idx, 0);
+    f_populate_home_preview_inside_card(card, 200, 108, model_idx, 0);
 }
 
 static lv_obj_t *f_build_model_card(lv_obj_t *parent, int model_idx, int x, int is_center) {
@@ -349,35 +364,34 @@ static void f_build_models_page(lv_obj_t *p) {
 
     lv_obj_t *dlg = f_rect(w_mod_confirm_overlay, 32, 10, 256, 220, 0xFFFFFF, LV_OPA_COVER, 14, 2, 0x3B82F6);
     lv_obj_remove_flag(dlg, LV_OBJ_FLAG_CLICKABLE);
-    f_label(dlg, 0, 5, 256, os_lang_vi ? "Chuyen sang" : "Switch to", &lv_font_montserrat_14, 0x0F172A, LV_TEXT_ALIGN_CENTER);
+    char sw_hdr[40];
+    snprintf(sw_hdr, sizeof(sw_hdr), "%s %.16s", os_lang_vi ? "Chuyen sang" : "Switch to", m->tab_name);
+    w_mod_modal_name = f_label(dlg, 0, 7, 256, sw_hdr, &lv_font_montserrat_14, 0x0F172A, LV_TEXT_ALIGN_CENTER);
 
-    /* Full Figma Mini Home Preview inside Confirmation Modal (lazy-populated on open) */
-    w_mod_modal_card = f_rect(dlg, 42, 24, 172, 100, 0xEFF6FF, LV_OPA_COVER, 10, 2, 0x1D4ED8);
+    /* Full Figma Mini Home Preview inside Confirmation Modal (expanded 200x108 for crisp zero-overlap preview) */
+    w_mod_modal_card = f_rect(dlg, 28, 28, 200, 108, 0xEFF6FF, LV_OPA_COVER, 10, 2, 0x1D4ED8);
 
     /* 4 SwitchModelPills (CRU, QUAD, FIXED, V-TAIL) */
     static const uint32_t pill_colors[4] = {0x1D4ED8, 0x047857, 0x0369A1, 0x6D28D9};
     static const char *pill_names[4] = {"CRU", "QUAD", "FIXED", "V-TAIL"};
     for (int i = 0; i < 4; ++i) {
-        w_mod_modal_pills[i] = f_rect(dlg, 16 + i * 58, 128, 52, 18,
-                                      pill_colors[i], LV_OPA_COVER, 9, 0, 0xFFFFFF);
-        f_label(w_mod_modal_pills[i], 0, 2, 52, pill_names[i],
+        w_mod_modal_pills[i] = f_rect(dlg, 16 + i * 58, 144, 52, 20,
+                                      pill_colors[i], LV_OPA_COVER, 10, 0, 0xFFFFFF);
+        f_label(w_mod_modal_pills[i], 0, 3, 52, pill_names[i],
                 &lv_font_montserrat_12, 0xFFFFFF, LV_TEXT_ALIGN_CENTER);
         lv_obj_add_flag(w_mod_modal_pills[i], LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(w_mod_modal_pills[i], on_model_pill_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
     }
 
-    w_mod_modal_name = f_label(dlg, 0, 149, 256, m->tab_name,
-                               &lv_font_montserrat_14, 0x0F172A, LV_TEXT_ALIGN_CENTER);
-
     /* Cancel & Switch Buttons (Figma 2007:1579) */
-    lv_obj_t *btn_cancel = f_rect(dlg, 14, 170, 108, 38, 0xE2E8F0, LV_OPA_COVER, 10, 1, 0x94A3B8);
-    f_label(btn_cancel, 0, 11, 108, os_lang_vi ? "Huy" : "Cancel", &lv_font_montserrat_14, 0x0F172A, LV_TEXT_ALIGN_CENTER);
+    lv_obj_t *btn_cancel = f_rect(dlg, 14, 173, 108, 36, 0xE2E8F0, LV_OPA_COVER, 10, 1, 0x94A3B8);
+    f_label(btn_cancel, 0, 10, 108, os_lang_vi ? "Huy" : "Cancel", &lv_font_montserrat_14, 0x0F172A, LV_TEXT_ALIGN_CENTER);
     lv_obj_add_flag(btn_cancel, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_ext_click_area(btn_cancel, 12);
     lv_obj_add_event_cb(btn_cancel, on_model_confirm_cancel_cb, LV_EVENT_CLICKED, NULL);
 
-    lv_obj_t *btn_switch = f_rect(dlg, 134, 170, 108, 38, 0x1D4ED8, LV_OPA_COVER, 10, 0, 0);
-    f_label(btn_switch, 0, 11, 108, os_lang_vi ? "Chuyen" : "Switch", &lv_font_montserrat_14, 0xFFFFFF, LV_TEXT_ALIGN_CENTER);
+    lv_obj_t *btn_switch = f_rect(dlg, 134, 173, 108, 36, 0x1D4ED8, LV_OPA_COVER, 10, 0, 0);
+    f_label(btn_switch, 0, 10, 108, os_lang_vi ? "Chuyen" : "Switch", &lv_font_montserrat_14, 0xFFFFFF, LV_TEXT_ALIGN_CENTER);
     lv_obj_add_flag(btn_switch, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_ext_click_area(btn_switch, 12);
     lv_obj_add_event_cb(btn_switch, on_model_confirm_switch_cb, LV_EVENT_CLICKED, NULL);

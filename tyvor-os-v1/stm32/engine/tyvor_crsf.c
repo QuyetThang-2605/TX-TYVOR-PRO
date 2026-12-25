@@ -133,6 +133,24 @@ static int tyvor_crsf_send_cmd_bind(tyvor_crsf_t *c) {
     return 0;
 }
 
+int tyvor_crsf_send_model_id(tyvor_crsf_t *c, uint8_t model_id) {
+    if (!c || !c->tx_fn) return -1;
+    uint8_t cmd[10];
+    cmd[0] = CRSF_ADDR_CRSF_TRANSMITTER;     /* 0xEE */
+    cmd[1] = 8u;                             /* type + dst + src + subcmd_rx + subcmd_model + model_id + crc_ba + crc_d5 */
+    cmd[2] = CRSF_FRAMETYPE_COMMAND;         /* 0x32 */
+    cmd[3] = CRSF_ADDR_CRSF_TRANSMITTER;     /* 0xEE */
+    cmd[4] = CRSF_ADDR_RADIO_TRANSMITTER;    /* 0xEA */
+    cmd[5] = CRSF_COMMAND_SUBCMD_RX;         /* 0x10 */
+    cmd[6] = CRSF_COMMAND_SUBCMD_MODEL_ID;   /* 0x05 */
+    cmd[7] = model_id;
+    cmd[8] = tyvor_crsf_crc8_ba(&cmd[2], 6u);
+    cmd[9] = tyvor_crsf_crc8(&cmd[2], 7u);
+    if (c->tx_fn(c->tx_ctx, cmd, sizeof(cmd)) != 0) return -1;
+    ++c->tx_frames;
+    return 0;
+}
+
 int tyvor_crsf_send_bind(tyvor_crsf_t *c, uint64_t now_ms) {
     if (!c || !c->tx_fn) return -1;
     c->binding_active = 1u;
@@ -391,12 +409,14 @@ static int tyvor_crsf_decode_frame(tyvor_crsf_t *c, uint64_t now_ms) {
     } else if (type == CRSF_FRAMETYPE_GPS && pl_len >= 15u) {
         int32_t lat = read_be32(&pl[0]);
         int32_t lon = read_be32(&pl[4]);
+        uint16_t raw_alt = read_be16(&pl[12]);
         uint8_t sats = (pl[14] > 64u) ? 64u : pl[14];
         if (lat >= -900000000 && lat <= 900000000 &&
             lon >= -1800000000 && lon <= 1800000000) {
             c->telem.values.latitude_e7 = lat;
             c->telem.values.longitude_e7 = lon;
             c->telem.values.satellites = sats;
+            c->gps_alt_m = (int16_t)((int32_t)raw_alt - 1000);
             c->telem.present = TYVOR_T_GPS;
             c->telem.values.valid = TYVOR_T_GPS;
             updated = 1;

@@ -317,9 +317,10 @@ int tyvor_sd_mount(void) {
     return 0;
 }
 
-void tyvor_sd_poll(uint64_t now_ms) {
+void tyvor_sd_poll(uint64_t now_ms, int allow_mount) {
     static uint64_t next_poll_ms = 0;
     static uint64_t next_retry_ms = 0;
+    static uint8_t  fail_streak = 0;
 
     if (now_ms < next_poll_ms) return;
     next_poll_ms = now_ms + 250u;
@@ -328,6 +329,7 @@ void tyvor_sd_poll(uint64_t now_ms) {
     g_tyvor_sd_info.detected = (uint8_t)ins;
 
     if (!ins) {
+        fail_streak = 0;
         if (g_tyvor_sd_info.state != TYVOR_SD_STATE_ABSENT) {
             g_tyvor_sd_info.state = TYVOR_SD_STATE_ABSENT;
             g_tyvor_sd_info.sdhc = 0;
@@ -338,10 +340,17 @@ void tyvor_sd_poll(uint64_t now_ms) {
         return;
     }
 
+    /* Never execute blocking SD mount/ACMD41 while aircraft is armed or throttle is active */
+    if (!allow_mount) return;
+
     if (g_tyvor_sd_info.state == TYVOR_SD_STATE_ABSENT ||
         (g_tyvor_sd_info.state == TYVOR_SD_STATE_ERROR && now_ms >= next_retry_ms)) {
         if (tyvor_sd_mount() != 0) {
-            next_retry_ms = now_ms + 2000u; /* Retry every 2s if card failed init */
+            if (fail_streak < 10u) ++fail_streak;
+            uint32_t backoff = (fail_streak >= 3u) ? 5000u : 2000u;
+            next_retry_ms = now_ms + backoff;
+        } else {
+            fail_streak = 0;
         }
     }
 }
