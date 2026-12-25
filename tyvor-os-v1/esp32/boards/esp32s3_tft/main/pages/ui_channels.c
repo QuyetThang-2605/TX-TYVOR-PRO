@@ -108,6 +108,7 @@ static void f_channels_handle_tap(int tx, int ty) {
     }
 
     if (changed) {
+        esp_send_ext_ch_cfg(ch);
         os_config_save();
         f_invalidate_page(FIGMA_PAGE_CHANNELS);
         f_open_page(FIGMA_PAGE_CHANNELS);

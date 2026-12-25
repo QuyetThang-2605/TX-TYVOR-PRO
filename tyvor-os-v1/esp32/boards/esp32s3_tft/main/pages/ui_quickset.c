@@ -151,25 +151,51 @@ static void os_sync_all_to_stm32(void) {
     os_boot_sync_next_ms = millis();
 }
 
+static void esp_send_ext_ch_cfg(int ch) {
+    if (ch < 0 || ch >= 10 || !ui_endpoint.link.ready) return;
+    uint8_t pkt[8];
+    size_t n = tyvor_ext_encode_ch_cfg((uint8_t)ch, os_ch_cfg[ch].rev, os_ch_cfg[ch].subtrim,
+                                       os_ch_cfg[ch].min_pct, os_ch_cfg[ch].max_pct, pkt);
+    if (n > 0u) {
+        (void)tyvor_ui_endpoint_send_ext(&ui_endpoint, pkt, (uint8_t)n);
+    }
+}
+
+static void esp_send_ext_model_cfg(int model_idx) {
+    if (!ui_endpoint.link.ready) return;
+    int idx = f_clamp_model_idx(model_idx);
+    uint8_t pkt[5];
+    size_t n = tyvor_ext_encode_model_cfg((uint8_t)idx, (uint8_t)(idx & 3), pkt);
+    if (n > 0u) {
+        (void)tyvor_ui_endpoint_send_ext(&ui_endpoint, pkt, (uint8_t)n);
+    }
+}
+
 static void os_sync_poll(uint64_t now) {
     if (os_boot_sync_step < 0 || !ui_endpoint.link.ready || now < os_boot_sync_next_ms) return;
-    const uint8_t cmds[11] = {
-        (uint8_t)(os_rf_output_on ? 0x31u : 0x30u),
-        (uint8_t)(0x00u + (uint8_t)os_power_idx),
-        (uint8_t)(0x10u + (uint8_t)os_elrs_rate_idx),
-        (uint8_t)(0x50u + (uint8_t)os_telem_ratio_idx),
-        (uint8_t)(os_model_match ? 0x61u : 0x60u),
-        (uint8_t)(os_rf_external ? 0x71u : 0x70u),
-        (uint8_t)(os_thr_lock_on ? 0x81u : 0x80u),
-        (uint8_t)((os_stick_mode == 2) ? 0x91u : 0x90u),
-        (uint8_t)(0xA0u + ((uint8_t)os_active_model & 0x03u)),
-        (uint8_t)(0xD0u | (os_ch_rev_mask & 0x0Fu)),
-        (uint8_t)(0xE0u | ((os_ch_rev_mask >> 4) & 0x01u))
-    };
-    esp_send_quickset_cmd(cmds[os_boot_sync_step]);
+    if (os_boot_sync_step < 11) {
+        const uint8_t cmds[11] = {
+            (uint8_t)(os_rf_output_on ? 0x31u : 0x30u),
+            (uint8_t)(0x00u + (uint8_t)os_power_idx),
+            (uint8_t)(0x10u + (uint8_t)os_elrs_rate_idx),
+            (uint8_t)(0x50u + (uint8_t)os_telem_ratio_idx),
+            (uint8_t)(os_model_match ? 0x61u : 0x60u),
+            (uint8_t)(os_rf_external ? 0x71u : 0x70u),
+            (uint8_t)(os_thr_lock_on ? 0x81u : 0x80u),
+            (uint8_t)((os_stick_mode == 2) ? 0x91u : 0x90u),
+            (uint8_t)(0xA0u + ((uint8_t)os_active_model & 0x03u)),
+            (uint8_t)(0xD0u | (os_ch_rev_mask & 0x0Fu)),
+            (uint8_t)(0xE0u | ((os_ch_rev_mask >> 4) & 0x01u))
+        };
+        esp_send_quickset_cmd(cmds[os_boot_sync_step]);
+    } else if (os_boot_sync_step < 21) {
+        esp_send_ext_ch_cfg(os_boot_sync_step - 11);
+    } else {
+        esp_send_ext_model_cfg(os_active_model);
+    }
     os_boot_sync_step++;
     os_boot_sync_next_ms = now + 35u;
-    if (os_boot_sync_step >= 11) {
+    if (os_boot_sync_step >= 22) {
         os_boot_sync_step = -1;
     }
 }

@@ -179,12 +179,13 @@ static volatile uint16_t amoled_border_be = 0x0000u;
 static uint16_t amoled_painted_border_be = 0xFFFFu;
 static uint8_t amoled_last_hw_br = 0xB0;
 
-/* Pre-transposed Native 462x346 RGB565 BE Page Snapshots in 8MB Octal PSRAM (6 x 319.7 KB = 1.92 MB)
- * Enables 0.0ms-LVGL-render LOCKED 60.0 FPS Push Transitions via pure PSRAM -> 64KB DMA streaming! */
-#define TYVOR_SNAP_SLOTS 6
+/* Pre-transposed Native 462x346 RGB565 BE Page Snapshots in 8MB Octal PSRAM (7 x 319.7 KB = 2.24 MB)
+ * Enables 0.0ms-LVGL-render LOCKED 60.0 FPS iOS/Android Transitions via pure PSRAM -> 32KB DMA streaming! */
+#define TYVOR_SNAP_SLOTS 7
 static uint16_t *page_native_snap[TYVOR_SNAP_SLOTS] = {NULL};
 static volatile uint8_t page_snap_valid[TYVOR_SNAP_SLOTS] = {0};
 static volatile int amoled_capture_slot = -1; /* Active page slot to mirror on idle flushes */
+static volatile int amoled_capture_only = 0;  /* 1 = silent off-screen PSRAM pre-warm behind Owl splash */
 
 static int tyvor_page_to_snap_slot(unsigned page) {
     switch (page) {
@@ -194,6 +195,7 @@ static int tyvor_page_to_snap_slot(unsigned page) {
     case 8:  return 3; /* FIGMA_PAGE_QUICKSET_MENU */
     case 14: return 4; /* FIGMA_PAGE_SETTINGS_MENU */
     case 21: return 5; /* FIGMA_PAGE_ABOUT */
+    case 7:  return 6; /* FIGMA_PAGE_QUICK_SETTINGS (Brightness / Volume) */
     default: return -1;
     }
 }
@@ -473,10 +475,18 @@ static void co5300_paint_border_core1(uint16_t border_be) {
     amoled_painted_border_be = border_be;
 }
 
+static inline uint16_t rgb565_be_dim(uint16_t px_be, int k_16) {
+    uint16_t p = __builtin_bswap16(px_be);
+    uint32_t r = ((p >> 11) * (uint32_t)k_16) >> 4;
+    uint32_t g = (((p >> 5) & 0x3Fu) * (uint32_t)k_16) >> 4;
+    uint32_t b = ((p & 0x1Fu) * (uint32_t)k_16) >> 4;
+    return __builtin_bswap16((uint16_t)((r << 11) | (g << 5) | b));
+}
+
 static void amoled_execute_composite(const amoled_flush_job_t *job) {
     const uint16_t *sa = job->snap_a;
-    const uint16_t *sb = job->snap_b;
-    if (!sa || !sb) return;
+    const uint16_t *sb = job->snap_b; /* NULL = iOS Rubber-Band edge bounce over Ice Blue backdrop */
+    if (!sa) return;
 
     if (amoled_need_reinit) {
         amoled_need_reinit = 0;
@@ -523,42 +533,86 @@ static void amoled_execute_composite(const amoled_flush_job_t *job) {
         amoled_dma_idx ^= 1;
 
         if (is_h) {
-            /* Horizontal Push: pure sequential memcpy from PSRAM (75 MB/s) -> 32KB DMA buffer! */
+            /* Horizontal Push + 4px iOS Soft Edge Shadow (or Rubber-Band if sb == NULL) */
             int shift = (d < 0) ? -d : d;
             if (shift > dst_h) shift = dst_h;
+            int split = (d <= 0) ? (dst_h - shift) : shift;
+            int has_seam = (sb != NULL && shift > 0 && shift < dst_h);
             for (int r = 0; r < chunk; ++r) {
                 int gy = row_off + r;
-                const uint16_t *src_row;
+                uint16_t *out = dst + (size_t)r * (size_t)dst_w;
                 if (d <= 0) {
                     /* SWIPE_LEFT: from shifts left, to enters from right */
-                    int split = dst_h - shift;
-                    src_row = (gy < split) ? (sa + (size_t)(gy + shift) * (size_t)dst_w)
-                                           : (sb + (size_t)(gy - split) * (size_t)dst_w);
+                    if (gy < split) {
+                        memcpy(out, sa + (size_t)(gy + shift) * (size_t)dst_w, (size_t)dst_w * 2u);
+                        int dist = split - 1 - gy;
+                        if (has_seam && dist < 4) {
+                            static const int k_sh[4] = {12, 13, 14, 15};
+                            int k = k_sh[dist];
+                            for (int dx = 0; dx < dst_w; ++dx) out[dx] = rgb565_be_dim(out[dx], k);
+                        }
+                    } else if (sb) {
+                        memcpy(out, sb + (size_t)(gy - split) * (size_t)dst_w, (size_t)dst_w * 2u);
+                    } else {
+                        for (int dx = 0; dx < dst_w; ++dx) out[dx] = border_be;
+                    }
                 } else {
                     /* SWIPE_RIGHT: from shifts right, to enters from left */
-                    src_row = (gy < shift) ? (sb + (size_t)(dst_h - shift + gy) * (size_t)dst_w)
-                                           : (sa + (size_t)(gy - shift) * (size_t)dst_w);
+                    if (gy < shift) {
+                        if (sb) {
+                            memcpy(out, sb + (size_t)(dst_h - shift + gy) * (size_t)dst_w, (size_t)dst_w * 2u);
+                        } else {
+                            for (int dx = 0; dx < dst_w; ++dx) out[dx] = border_be;
+                        }
+                    } else {
+                        memcpy(out, sa + (size_t)(gy - shift) * (size_t)dst_w, (size_t)dst_w * 2u);
+                        int dist = gy - shift;
+                        if (has_seam && dist < 4) {
+                            static const int k_sh[4] = {12, 13, 14, 15};
+                            int k = k_sh[dist];
+                            for (int dx = 0; dx < dst_w; ++dx) out[dx] = rgb565_be_dim(out[dx], k);
+                        }
+                    }
                 }
-                memcpy(dst + (size_t)r * (size_t)dst_w, src_row, (size_t)dst_w * 2u);
             }
         } else {
-            /* Vertical Push: 2 memcpy slices per native row (inverted native X = 345 - ly) */
+            /* Vertical Push + 4px iOS Soft Edge Shadow (or Rubber-Band if sb == NULL) */
             int shift = (d < 0) ? -d : d;
             if (shift > dst_w) shift = dst_w;
             int keep = dst_w - shift;
+            int has_seam = (sb != NULL && shift > 0 && shift < dst_w);
+            static const int k_sh[4] = {12, 13, 14, 15};
             for (int r = 0; r < chunk; ++r) {
                 int gy = row_off + r;
                 uint16_t *out = dst + (size_t)r * (size_t)dst_w;
                 const uint16_t *ra = sa + (size_t)gy * (size_t)dst_w;
-                const uint16_t *rb = sb + (size_t)gy * (size_t)dst_w;
+                const uint16_t *rb = sb ? (sb + (size_t)gy * (size_t)dst_w) : NULL;
                 if (d <= 0) {
                     /* SWIPE_UP: to enters from bottom (low nx), from shifts up (high nx) */
-                    if (shift > 0) memcpy(out, rb + keep, (size_t)shift * 2u);
-                    if (keep > 0)  memcpy(out + shift, ra, (size_t)keep * 2u);
+                    if (shift > 0) {
+                        if (rb) memcpy(out, rb + keep, (size_t)shift * 2u);
+                        else    for (int i = 0; i < shift; ++i) out[i] = border_be;
+                    }
+                    if (keep > 0) {
+                        memcpy(out + shift, ra, (size_t)keep * 2u);
+                        if (has_seam) {
+                            int lim = (keep < 4) ? keep : 4;
+                            for (int i = 0; i < lim; ++i) out[shift + i] = rgb565_be_dim(out[shift + i], k_sh[i]);
+                        }
+                    }
                 } else {
                     /* SWIPE_DOWN: from shifts down (low nx), to enters from top (high nx) */
-                    if (keep > 0)  memcpy(out, ra + shift, (size_t)keep * 2u);
-                    if (shift > 0) memcpy(out + keep, rb, (size_t)shift * 2u);
+                    if (keep > 0) {
+                        memcpy(out, ra + shift, (size_t)keep * 2u);
+                        if (has_seam) {
+                            int lim = (keep < 4) ? keep : 4;
+                            for (int i = 0; i < lim; ++i) out[keep - 1 - i] = rgb565_be_dim(out[keep - 1 - i], k_sh[i]);
+                        }
+                    }
+                    if (shift > 0) {
+                        if (rb) memcpy(out + keep, rb, (size_t)shift * 2u);
+                        else    for (int i = 0; i < shift; ++i) out[keep + i] = border_be;
+                    }
                 }
             }
         }
@@ -590,6 +644,23 @@ static void amoled_execute_flush(const amoled_flush_job_t *job) {
     int ui_h = y2 - y1 + 1;
     const uint16_t *src = job->src;
     int fast_mode = job->fast_mode;
+
+    /* Silent Off-Screen Capture-Only Mode (pre-warming PSRAM snapshots behind Owl splash without QSPI flicker!) */
+    if (amoled_capture_only) {
+        int sslot = job->snap_slot;
+        if (sslot >= 0 && sslot < TYVOR_SNAP_SLOTS && page_native_snap[sslot] &&
+            ui_w == UI_W && ui_h == UI_H) {
+            uint16_t *snap_buf = page_native_snap[sslot];
+            for (int sx = 0; sx < UI_W; ++sx) {
+                uint16_t *out = snap_buf + (size_t)sx * (size_t)UI_H;
+                for (int dx = 0; dx < UI_H; ++dx) {
+                    out[dx] = __builtin_bswap16(src[(size_t)(UI_H - 1 - dx) * (size_t)UI_W + (size_t)sx]);
+                }
+            }
+            page_snap_valid[sslot] = 1;
+        }
+        return;
+    }
 
     /* Auto-recover CO5300 panel safely on Core 1 if TE watchdog detected brownout */
     if (amoled_need_reinit) {
@@ -765,11 +836,12 @@ static void amoled_flush_task(void *arg) {
 
 static void amoled_submit_composite(int slot_a, int slot_b, int is_horiz, int d_px) {
     if (!amoled_flush_req_sem || !amoled_flush_idle_sem) return;
-    if (slot_a < 0 || slot_b < 0 || !page_snap_valid[slot_a] || !page_snap_valid[slot_b]) return;
+    if (slot_a < 0 || !page_snap_valid[slot_a]) return;
+    if (slot_b >= 0 && !page_snap_valid[slot_b]) return;
     xSemaphoreTake(amoled_flush_idle_sem, portMAX_DELAY);
     amoled_job.is_comp = 1;
     amoled_job.snap_a = page_native_snap[slot_a];
-    amoled_job.snap_b = page_native_snap[slot_b];
+    amoled_job.snap_b = (slot_b >= 0) ? page_native_snap[slot_b] : NULL;
     amoled_job.comp_horiz = is_horiz;
     amoled_job.comp_d = d_px;
     xSemaphoreGive(amoled_flush_req_sem);
@@ -1143,6 +1215,8 @@ static void f_close_model_confirm_modal(void);
 static void f_confirm_switch_model(void);
 static void f_refresh_models_page_dir(int enter_x);
 static void esp_send_quickset_cmd(uint8_t cmd);
+static void esp_send_ext_ch_cfg(int ch);
+static void esp_send_ext_model_cfg(int model_idx);
 static void f_quickset_handle_card(int idx);
 static void f_tx_power_select(int idx);
 static void f_elrs_handle_row(int row);
@@ -1379,11 +1453,12 @@ static void tyvor_snap_anim_step(uint64_t now) {
         d = g_snap_anim.end_d;
         done = 1;
     } else {
-        /* Cubic ease-out: 1 - (1 - t)^3 (silky Oxbot deceleration) */
+        /* iOS Quartic Deceleration: 1 - (1 - t)^4 (silky smartphone spring-like landing) */
         uint32_t t = (uint32_t)((elapsed * 1024u) / g_snap_anim.dur_ms);
         uint32_t inv = 1024u - t;
-        uint32_t inv3 = (uint32_t)(((uint64_t)inv * inv * inv) >> 20);
-        uint32_t ease = 1024u - inv3;
+        uint32_t inv2 = (uint32_t)(((uint64_t)inv * inv) >> 10);
+        uint32_t inv4 = (uint32_t)(((uint64_t)inv2 * inv2) >> 10);
+        uint32_t ease = 1024u - inv4;
         d = g_snap_anim.start_d + (int)(((int64_t)(g_snap_anim.end_d - g_snap_anim.start_d) * (int64_t)ease) / 1024);
     }
     if (d != g_snap_anim.last_d || done) {
@@ -1446,6 +1521,20 @@ static void tyvor_trans_drag_update(tyvor_gesture_axis_t axis, int delta_px) {
      * FALLBACK: Standard LVGL 2-page push if either page snapshot isn't cached yet. */
     unsigned to = g_trans.to_page;
     g_trans_using_snap = 0;
+    if (to == TYVOR_PAGE_NONE || to == figma_page) {
+        /* iOS Rubber-Band Bounce at boundary pages (Telemetry, About, Quick Settings, etc.) */
+        int slot_a = tyvor_page_to_snap_slot(figma_page);
+        if (slot_a >= 0 && page_snap_valid[slot_a] && figma_page != FIGMA_PAGE_MODELS) {
+            int is_h = (axis == TYVOR_AXIS_HORIZ);
+            int d = is_h ? SX(delta_px) : SY(delta_px);
+            int rb_d = (d * 28) / 100; /* Smooth 0.28x iOS resistance */
+            if (rb_d > 52) rb_d = 52;
+            if (rb_d < -52) rb_d = -52;
+            g_trans_using_snap = 1;
+            amoled_submit_composite(slot_a, -1, is_h, rb_d);
+        }
+        return;
+    }
     if (to < FIGMA_PAGE_COUNT && to != figma_page) {
         int slot_a = tyvor_page_to_snap_slot(figma_page);
         int slot_b = tyvor_page_to_snap_slot(to);
@@ -1536,6 +1625,19 @@ static void tyvor_trans_release(void) {
     int used_snap = g_trans_using_snap;
     g_trans_using_snap = 0;
     int commit_px = (figma_page == FIGMA_PAGE_MODELS && target == FIGMA_PAGE_MODELS) ? 20 : 32;
+    if (used_snap && (target == TYVOR_PAGE_NONE || target == figma_page)) {
+        /* iOS Rubber-Band Spring-Back to 0 */
+        int slot_a = tyvor_page_to_snap_slot(figma_page);
+        int is_x = (g_trans.axis == TYVOR_AXIS_HORIZ);
+        int raw_d = is_x ? SX(off_px) : SY(off_px);
+        int rb_d = (raw_d * 28) / 100;
+        if (rb_d > 52) rb_d = 52;
+        if (rb_d < -52) rb_d = -52;
+        if (slot_a >= 0 && rb_d != 0) {
+            g_snap_anim = (tyvor_snap_anim_t){1, slot_a, -1, is_x, rb_d, 0, rb_d, millis(), 165u};
+        }
+        return;
+    }
     if (used_snap && target < FIGMA_PAGE_COUNT && target != figma_page) {
         int slot_a = tyvor_page_to_snap_slot(figma_page);
         int slot_b = tyvor_page_to_snap_slot(target);
@@ -1544,12 +1646,19 @@ static void tyvor_trans_release(void) {
         int cur_d = is_x ? SX(off_px) : SY(off_px);
         if (cur_d < -span) cur_d = -span;
         if (cur_d > span) cur_d = span;
+        int abs_v = abs(vel);
         if (abs_off >= commit_px || fast_flick) {
             int end_d = (g_trans.dir == TYVOR_SWIPE_LEFT || g_trans.dir == TYVOR_SWIPE_UP) ? -span : span;
             int rem = abs(end_d - cur_d);
-            uint32_t dur = (uint32_t)((rem * 185) / span);
-            if (dur < 80u) dur = 80u;
-            if (dur > 185u) dur = 185u;
+            /* Velocity Inheritance: fast flick glides briskly, gentle release settles luxuriously */
+            uint32_t dur = (uint32_t)((rem * 215) / span);
+            if (abs_v > 25) {
+                uint32_t boost = 100u + (uint32_t)((abs_v - 25) * 2);
+                if (boost > 220u) boost = 220u;
+                dur = (dur * 100u) / boost;
+            }
+            if (dur < 85u) dur = 85u;
+            if (dur > 215u) dur = 215u;
             if (target != FIGMA_PAGE_SLEEP_SAVER) active_non_sleep_page = target;
             g_gesture.cooldown_until_ms = millis() + TYVOR_SWIPE_COOLDOWN_MS;
             figma_page = target;
@@ -1557,9 +1666,9 @@ static void tyvor_trans_release(void) {
             sleep_active = 0;
             g_snap_anim = (tyvor_snap_anim_t){1, slot_a, slot_b, is_x, cur_d, end_d, cur_d, millis(), dur};
         } else {
-            uint32_t dur = (uint32_t)((abs(cur_d) * 150) / span);
-            if (dur < 75u) dur = 75u;
-            if (dur > 145u) dur = 145u;
+            uint32_t dur = (uint32_t)((abs(cur_d) * 165) / span);
+            if (dur < 80u) dur = 80u;
+            if (dur > 165u) dur = 165u;
             g_snap_anim = (tyvor_snap_anim_t){1, slot_a, slot_b, is_x, cur_d, 0, cur_d, millis(), dur};
         }
         return;
@@ -1751,6 +1860,10 @@ static void lvgl_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
             touch_max_move = 0;
             touch_started_in_motion = (g_snap_anim.active || g_trans.state != TYVOR_TRANS_IDLE ||
                                        now < touch_suppress_click_until_ms) ? 1 : 0;
+            if (g_snap_anim.active) {
+                /* Interruptible iOS glide: touching mid-animation settles immediately for 0ms chained swipes */
+                tyvor_snap_anim_finish();
+            }
             qs_slider_drag = 0;
             touch_start_x = x;
             touch_start_y = y;
@@ -2843,6 +2956,44 @@ static void run_tyvor_boot_splash(void) {
         }
     }
 
+    /* Pre-build & silently pre-warm ALL 6 secondary PSRAM snapshots OFF-SCREEN
+     * while Owl splash is still displayed -> EVEN THE VERY FIRST SWIPE is locked 60.0 FPS! */
+    {
+        static const unsigned k_prebuild[] = {
+            FIGMA_PAGE_MODELS, FIGMA_PAGE_TELEMETRY,
+            FIGMA_PAGE_QUICKSET_MENU, FIGMA_PAGE_SETTINGS_MENU,
+            FIGMA_PAGE_ABOUT, FIGMA_PAGE_QUICK_SETTINGS
+        };
+        int64_t tw0 = esp_timer_get_time();
+        int warmed = 0;
+        lv_obj_add_flag(splash, LV_OBJ_FLAG_HIDDEN);
+        amoled_capture_only = 1;
+        for (size_t i = 0; i < sizeof(k_prebuild) / sizeof(k_prebuild[0]); ++i) {
+            unsigned p = k_prebuild[i];
+            f_ensure_page_built(p);
+            int slot = tyvor_page_to_snap_slot(p);
+            if (slot >= 0 && page_containers[p]) {
+                lv_obj_set_pos(page_containers[p], 0, 0);
+                lv_obj_remove_flag(page_containers[p], LV_OBJ_FLAG_HIDDEN);
+                amoled_capture_slot = slot;
+                lv_obj_invalidate(page_containers[p]);
+                lv_refr_now(oxbot_ui.display);
+                if (amoled_flush_idle_sem) {
+                    xSemaphoreTake(amoled_flush_idle_sem, portMAX_DELAY);
+                    xSemaphoreGive(amoled_flush_idle_sem);
+                }
+                lv_obj_add_flag(page_containers[p], LV_OBJ_FLAG_HIDDEN);
+                if (page_snap_valid[slot]) warmed++;
+            } else if (page_containers[p]) {
+                lv_obj_add_flag(page_containers[p], LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+        amoled_capture_only = 0;
+        amoled_capture_slot = -1;
+        ESP_LOGI(TAG, "PSRAM 7-slot Snapshots pre-warmed behind Owl splash: %d/6 secondary valid in %lld ms",
+                 warmed, (long long)((esp_timer_get_time() - tw0) / 1000));
+    }
+
     lv_obj_delete(splash);
     lv_obj_invalidate(oxbot_ui.root);
 }
@@ -3782,6 +3933,7 @@ static void f_close_model_confirm_modal(void) {
 static void f_confirm_switch_model(void) {
     f_close_model_confirm_modal();
     apply_model_profile(os_pending_model);
+    esp_send_ext_model_cfg(os_active_model);
     os_config_save();
     active_non_sleep_page = FIGMA_PAGE_HOME;
     f_open_page(FIGMA_PAGE_HOME);
@@ -4807,15 +4959,19 @@ static void f_update_live_ui(uint64_t now) {
             else lv_obj_remove_flag(w_hdr_sig_x[cur_p], LV_OBJ_FLAG_HIDDEN);
         }
     }
-    /* Top-right header battery % + fill bar = Handset (TX) battery from STM32 PC0 */
+    /* Top-right header battery % + fill bar = Handset (TX) battery from STM32 PC0 (with 1Hz Low-Battery red blink <=15%) */
     static int prev_tx_pct = -99;
     static uint8_t prev_tx_chg = 0xFFu;
+    static int prev_tx_blink = -1;
     int tx_pct = (link_ok && g_esp_hw.valid) ? calc_tx_bat_pct(g_esp_hw.tx_bat_mv) : -1;
     uint8_t tx_chg = (link_ok && g_esp_hw.valid && (g_esp_hw.hw_flags & TYVOR_HW_FLAG_CHARGING)) ? 1u : 0u;
-    if (tx_pct != prev_tx_pct || tx_chg != prev_tx_chg || page_changed) {
+    int tx_low = (tx_pct >= 0 && tx_pct <= 15 && !tx_chg) ? 1 : 0;
+    int tx_blink = tx_low ? (int)((now / 500ULL) & 1ULL) : 0;
+    if (tx_pct != prev_tx_pct || tx_chg != prev_tx_chg || tx_blink != prev_tx_blink || page_changed) {
         prev_tx_pct = tx_pct;
         prev_tx_chg = tx_chg;
-        uint32_t tx_col = tx_chg ? 0x16A34A : ((tx_pct < 0) ? 0x94A3B8 : ((tx_pct > 40) ? 0x16A34A : ((tx_pct > 20) ? 0xF59E0B : 0xDC2626)));
+        prev_tx_blink = tx_blink;
+        uint32_t tx_col = tx_chg ? 0x16A34A : ((tx_pct < 0) ? 0x94A3B8 : ((tx_pct > 40) ? 0x16A34A : ((tx_pct > 20) ? 0xF59E0B : (tx_blink ? 0xFCA5A5 : 0xDC2626))));
         if (w_hdr_bat_pct[cur_p]) {
             char bpbuf[12];
             if (tx_pct >= 0) {
@@ -4825,7 +4981,7 @@ static void f_update_live_ui(uint64_t now) {
             }
             tyvor_ui321_text(w_hdr_bat_pct[cur_p], bpbuf);
             lv_obj_set_style_text_color(w_hdr_bat_pct[cur_p],
-                                        lv_color_hex(tx_chg ? 0x16A34A : ((tx_pct >= 0 && tx_pct <= 20) ? 0xDC2626 : 0x0F172A)), 0);
+                                        lv_color_hex(tx_chg ? 0x16A34A : (tx_low ? (tx_blink ? 0xEF4444 : 0x991B1B) : ((tx_pct >= 0 && tx_pct <= 20) ? 0xDC2626 : 0x0F172A))), 0);
         }
         if (w_hdr_bat_fill[cur_p]) {
             int fw = (tx_pct >= 0) ? (2 + (tx_pct * 14) / 100) : 6;
@@ -5016,12 +5172,18 @@ static void f_update_live_ui(uint64_t now) {
                 lv_obj_set_style_bg_color(w_home_bat_bar, lv_color_hex(bcol), 0);
             }
         }
+        static int prev_gps_alt_m = -32768;
         int gps_fix = (link_ok && (snap->telemetry.valid & TYVOR_T_GPS)) ? 1 : 0;
-        if (w_home_alt_lbl && gps_fix != prev_gps_fix) {
+        int cur_alt_m = (link_ok && g_esp_hw.valid) ? (int)g_esp_hw.gps_alt_m : 0;
+        if (w_home_alt_lbl && (gps_fix != prev_gps_fix || (gps_fix && cur_alt_m != prev_gps_alt_m) || page_changed)) {
             prev_gps_fix = gps_fix;
-            tyvor_ui321_text(w_home_alt_lbl, gps_fix ? "0m" : "--m");
+            prev_gps_alt_m = cur_alt_m;
+            char abuf[16];
+            if (gps_fix) snprintf(abuf, sizeof(abuf), "%dm", cur_alt_m);
+            else         snprintf(abuf, sizeof(abuf), "--m");
+            tyvor_ui321_text(w_home_alt_lbl, abuf);
             lv_obj_set_style_text_color(w_home_alt_lbl,
-                                        lv_color_hex(gps_fix ? 0x38BDF8 : 0x94A3B8), 0);
+                                        lv_color_hex(gps_fix ? 0x0284C7 : 0x94A3B8), 0);
         }
         int sats = (int)((link_ok && snap->telemetry.valid) ? snap->telemetry.satellites : 0u);
         if (w_home_gps_val && sats != prev_sats) {
@@ -5078,16 +5240,31 @@ static void f_update_live_ui(uint64_t now) {
                                cy - (axes_y[g] * travel) / 100);
             }
         }
-        /* Live Gimbal Stick / Trim Ticks from CH1..CH4 */
-        if (w_home_trim_ticks[0] && sticks_changed) {
-            prev_rol = p_rol;
-            prev_pit = p_pit;
-            prev_thr = p_thr;
-            prev_yaw = p_yaw;
-            lv_obj_set_pos(w_home_trim_ticks[0], SX(2),   SY(88 - (p_thr * 38) / 100));
-            lv_obj_set_pos(w_home_trim_ticks[1], SX(310), SY(88 - (p_pit * 38) / 100));
-            lv_obj_set_pos(w_home_trim_ticks[2], SX(73 + (p_yaw * 38) / 100), SY(229));
-            lv_obj_set_pos(w_home_trim_ticks[3], SX(243 + (p_rol * 38) / 100), SY(229));
+        /* Live Trim Ticks: use real STM32 physical trims T1..T4 (g_esp_hw.trims) when PRO V2 linked! */
+        if (w_home_trim_ticks[0]) {
+            static int8_t prev_hw_trims[4] = {127, 127, 127, 127};
+            if (link_ok && g_esp_hw.valid) {
+                int t_chg = page_changed ||
+                            g_esp_hw.trims[0] != prev_hw_trims[0] || g_esp_hw.trims[1] != prev_hw_trims[1] ||
+                            g_esp_hw.trims[2] != prev_hw_trims[2] || g_esp_hw.trims[3] != prev_hw_trims[3];
+                if (t_chg) {
+                    for (int ti = 0; ti < 4; ++ti) prev_hw_trims[ti] = g_esp_hw.trims[ti];
+                    /* T3(idx 2)=Thr left vert, T2(idx 1)=Pit right vert, T4(idx 3)=Yaw bot-left, T1(idx 0)=Rol bot-right */
+                    lv_obj_set_pos(w_home_trim_ticks[0], SX(2),   SY(88 - ((int)g_esp_hw.trims[2] * 38) / 100));
+                    lv_obj_set_pos(w_home_trim_ticks[1], SX(310), SY(88 - ((int)g_esp_hw.trims[1] * 38) / 100));
+                    lv_obj_set_pos(w_home_trim_ticks[2], SX(73 + ((int)g_esp_hw.trims[3] * 38) / 100), SY(229));
+                    lv_obj_set_pos(w_home_trim_ticks[3], SX(243 + ((int)g_esp_hw.trims[0] * 38) / 100), SY(229));
+                }
+            } else if (sticks_changed) {
+                prev_rol = p_rol;
+                prev_pit = p_pit;
+                prev_thr = p_thr;
+                prev_yaw = p_yaw;
+                lv_obj_set_pos(w_home_trim_ticks[0], SX(2),   SY(88 - (p_thr * 38) / 100));
+                lv_obj_set_pos(w_home_trim_ticks[1], SX(310), SY(88 - (p_pit * 38) / 100));
+                lv_obj_set_pos(w_home_trim_ticks[2], SX(73 + (p_yaw * 38) / 100), SY(229));
+                lv_obj_set_pos(w_home_trim_ticks[3], SX(243 + (p_rol * 38) / 100), SY(229));
+            }
         }
     }
 
@@ -5820,23 +5997,16 @@ void app_main(void) {
              amoled_count_te_edges(200), gpio_get_level(AMOLED_TE_GPIO));
     run_tyvor_boot_splash();
 
-    /* 2. Open Figma Home Screen (with TYVOR branding) + Pre-build core swipe pages for ZERO first-swipe lag */
+    /* 2. Open Figma Home Screen IMMEDIATELY smooth (all 6 secondary PSRAM snapshots already pre-warmed behind Owl!) */
     amoled_border_be = __builtin_bswap16(0xB6BEu);
+    amoled_capture_only = 0;
+    amoled_capture_slot = tyvor_page_to_snap_slot(FIGMA_PAGE_HOME);
     f_open_page(FIGMA_PAGE_HOME);
     f_apply_screen_brightness(os_brightness_pct);
     lv_timer_handler();
-    {
-        static const unsigned k_prebuild[] = {
-            FIGMA_PAGE_MODELS, FIGMA_PAGE_TELEMETRY,
-            FIGMA_PAGE_QUICKSET_MENU, FIGMA_PAGE_SETTINGS_MENU,
-            FIGMA_PAGE_ABOUT, FIGMA_PAGE_QUICK_SETTINGS
-        };
-        for (size_t i = 0; i < sizeof(k_prebuild) / sizeof(k_prebuild[0]); ++i) {
-            f_ensure_page_built(k_prebuild[i]);
-            if (page_containers[k_prebuild[i]]) {
-                lv_obj_add_flag(page_containers[k_prebuild[i]], LV_OBJ_FLAG_HIDDEN);
-            }
-        }
+    if (amoled_flush_idle_sem) {
+        xSemaphoreTake(amoled_flush_idle_sem, portMAX_DELAY);
+        xSemaphoreGive(amoled_flush_idle_sem);
     }
     vTaskDelay(pdMS_TO_TICKS(50));
     ESP_LOGI(TAG, "DIAG TE edges after HOME (200ms): %d (level=%d) page=%u sleep=%d br=%d",
@@ -5989,6 +6159,33 @@ void app_main(void) {
             if (get_live_ch_raw(7, snap, valid) > 250) btns |= (1u << 3);
             if (get_live_ch_raw(9, snap, valid) > 250) btns |= (1u << 4);
             tyvor_usb_hid_send(c1, c2, c3, c4, c5, c6, btns);
+        }
+
+        /* Physical BTN_EXIT (STM32 PC5 via TYVOR_HW_FLAG_BTN_EXIT): wake Sleep, close modal/keyboard, or Back */
+        {
+            static uint8_t btn_exit_prev = 0u;
+            uint8_t btn_exit_now = (ui_endpoint.link.ready && g_esp_hw.valid &&
+                                    (g_esp_hw.hw_flags & TYVOR_HW_FLAG_BTN_EXIT)) ? 1u : 0u;
+            if (btn_exit_now && !btn_exit_prev) {
+                last_user_activity_ms = now;
+                if (sleep_active) {
+                    sleep_active = 0;
+                    f_open_page(active_non_sleep_page);
+                } else if (tyvor_keyboard_is_open()) {
+                    tyvor_keyboard_close();
+                } else if (w_usb_modal_overlay != NULL) {
+                    f_usb_modal_close();
+                } else if (os_model_modal_open) {
+                    f_close_model_confirm_modal();
+                } else if (figma_page == FIGMA_PAGE_CHANNELS && os_ch_edit_idx >= 0) {
+                    os_ch_edit_idx = -1;
+                    f_invalidate_page(FIGMA_PAGE_CHANNELS);
+                    f_open_page(FIGMA_PAGE_CHANNELS);
+                } else if (figma_page != FIGMA_PAGE_HOME && figma_page != FIGMA_PAGE_CHARGING) {
+                    f_navigate_back();
+                }
+            }
+            btn_exit_prev = btn_exit_now;
         }
 
         /* Off-Mode USB-C Charging Mode sync from STM32 (TYVOR_HW_FLAG_OFF_CHARGE) */
